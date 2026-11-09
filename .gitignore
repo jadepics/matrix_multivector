@@ -1,0 +1,10 @@
+build*/
+cmake-build*/
+results/
+__pycache__/
+*.pyc
+compile_commands.json
+.idea/
+
+# Project exclude paths
+/README.md
