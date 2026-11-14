@@ -14,6 +14,23 @@ find_package(OpenMP REQUIRED COMPONENTS C)
 option(MV_NATIVE "Ottimizza per la CPU su cui si compila: server omogenei" OFF)
 option(MV_VECTOR_REPORT "Genera un rapporto di vettorizzazione GCC" OFF)
 option(MV_SANITIZE "Abilita AddressSanitizer e UndefinedBehaviorSanitizer" OFF)
+option(MV_ENABLE_CUDA "Compila i kernel CUDA (richiede nvcc)" OFF)
+if(MV_ENABLE_CUDA)
+    # Imposta sm_75 prima di enable_language: CMake ne ha bisogno anche
+    # durante il rilevamento del compilatore CUDA.
+    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+        set(CMAKE_CUDA_ARCHITECTURES 75)
+    endif()
+    enable_language(CUDA)
+    find_package(CUDAToolkit REQUIRED)
+    # Quadro RTX 5000 = Turing / sm_75. Non dipendere dal default di nvcc.
+    add_library(mvcuda STATIC src/cuda_baseline.cu src/cuda_block_per_row.cu src/cuda_shared_tiled.cu)
+    target_include_directories(mvcuda PUBLIC include)
+    target_link_libraries(mvcuda PUBLIC CUDA::cudart)
+    set_target_properties(mvcuda PROPERTIES CUDA_STANDARD 14
+        CUDA_STANDARD_REQUIRED YES CUDA_ARCHITECTURES "75")
+    target_compile_options(mvcuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+endif()
 
 # Configurazione definitiva del kernel: 256x32 anche con una vecchia cache
 # CLion che contiene MV_BLOCK_N/MV_BLOCK_K del precedente tuning.
@@ -32,10 +49,14 @@ endif()
 
 add_library(mvcore
     src/common.c src/partition.c src/grid.c src/matgen.c
-    src/kernel.c src/serial.c src/mvm.c src/options.c
+    src/kernel.c src/kernel_register_tiled.c src/serial.c src/mvm.c src/options.c
     src/validate.c src/benchmark.c)
 target_include_directories(mvcore PUBLIC include)
 target_link_libraries(mvcore PUBLIC MPI::MPI_C OpenMP::OpenMP_C m)
+if(MV_ENABLE_CUDA)
+    target_compile_definitions(mvcore PUBLIC MV_ENABLE_CUDA=1)
+    target_link_libraries(mvcore PUBLIC mvcuda)
+endif()
 target_compile_options(mvcore PRIVATE -Wall -Wextra -Wpedantic)
 # Di norma si usano le costanti definitive 256x32 in kernel.c.
 # Soltanto il vecchio esperimento di tuning puo' sovrascriverle.
@@ -76,6 +97,12 @@ target_compile_options(mvm PRIVATE -Wall -Wextra -Wpedantic)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(test_register_tiled tests/test_register_tiled.c)
+    target_link_libraries(test_register_tiled PRIVATE mvcore)
+    target_compile_options(test_register_tiled PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME register_tiled COMMAND test_register_tiled)
+    set_tests_properties(register_tiled PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=2" TIMEOUT 120)
+
     add_executable(test_core tests/test_core.c)
     target_link_libraries(test_core PRIVATE mvcore)
     target_compile_options(test_core PRIVATE -Wall -Wextra -Wpedantic)
@@ -95,5 +122,44 @@ if(BUILD_TESTING)
             COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 6
                 ${MPIEXEC_PREFLAGS} $<TARGET_FILE:test_reordered> ${MPIEXEC_POSTFLAGS})
         set_tests_properties(mpi_reordered PROPERTIES PROCESSORS 6 TIMEOUT 60)
+        if(MV_ENABLE_CUDA)
+            add_test(NAME mpi_cuda_uneven
+                COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 4
+                    ${MPIEXEC_PREFLAGS} $<TARGET_FILE:mvm> ${MPIEXEC_POSTFLAGS}
+                    --M 11 --N 13 --k 3 --P 2 --Q 2 --threads 1
+                    --kernel cuda_baseline --warmup 1 --reps 3 --check)
+            set_tests_properties(mpi_cuda_uneven PROPERTIES PROCESSORS 4 TIMEOUT 120)
+            add_test(NAME mpi_cuda_block_per_row_uneven
+                COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 4
+                    ${MPIEXEC_PREFLAGS} $<TARGET_FILE:mvm> ${MPIEXEC_POSTFLAGS}
+                    --M 11 --N 13 --k 37 --P 2 --Q 2 --threads 1
+                    --kernel cuda_block_per_row --cuda-threads 256
+                    --warmup 1 --reps 3 --check)
+            set_tests_properties(mpi_cuda_block_per_row_uneven PROPERTIES PROCESSORS 4 TIMEOUT 120)
+            add_test(NAME mpi_cuda_shared_tiled_uneven
+                COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 4
+                    ${MPIEXEC_PREFLAGS} $<TARGET_FILE:mvm> ${MPIEXEC_POSTFLAGS}
+                    --M 11 --N 13 --k 37 --P 2 --Q 2 --threads 1
+                    --kernel cuda_shared_tiled --cuda-tile-m 16 --cuda-tile-n 64 --cuda-tile-k 8
+                    --warmup 1 --reps 3 --check)
+            set_tests_properties(mpi_cuda_shared_tiled_uneven PROPERTIES PROCESSORS 4 TIMEOUT 120)
+        endif()
+    endif()
+    if(MV_ENABLE_CUDA)
+        add_executable(test_cuda_baseline tests/test_cuda_baseline.c)
+        target_link_libraries(test_cuda_baseline PRIVATE mvcore)
+        target_compile_options(test_cuda_baseline PRIVATE -Wall -Wextra -Wpedantic)
+        add_test(NAME cuda_baseline COMMAND test_cuda_baseline)
+        set_tests_properties(cuda_baseline PROPERTIES TIMEOUT 120)
+        add_executable(test_cuda_block_per_row tests/test_cuda_block_per_row.c)
+        target_link_libraries(test_cuda_block_per_row PRIVATE mvcore)
+        target_compile_options(test_cuda_block_per_row PRIVATE -Wall -Wextra -Wpedantic)
+        add_test(NAME cuda_block_per_row COMMAND test_cuda_block_per_row)
+        set_tests_properties(cuda_block_per_row PROPERTIES TIMEOUT 120)
+        add_executable(test_cuda_shared_tiled tests/test_cuda_shared_tiled.c)
+        target_link_libraries(test_cuda_shared_tiled PRIVATE mvcore)
+        target_compile_options(test_cuda_shared_tiled PRIVATE -Wall -Wextra -Wpedantic)
+        add_test(NAME cuda_shared_tiled COMMAND test_cuda_shared_tiled)
+        set_tests_properties(cuda_shared_tiled PROPERTIES TIMEOUT 120)
     endif()
 endif()

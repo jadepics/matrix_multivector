@@ -11,26 +11,43 @@ static const char *summary_header =
     "mean_s,median_s,min_s,max_s,stddev_s,p95_s,gflops,mflops,preprocess_max_s,"
     "validation,relative_error,max_abs_error,checksum,memory_total_mib,memory_max_rank_mib,"
     "breakdown,bcast_max_mean_s,compute_max_mean_s,reduce_max_mean_s,omp_proc_bind,omp_places\n";
+static const char *summary_header_cuda =
+    "label,M,N,k,P,Q,ranks,threads,kernel,implementation,generator,seed,warmup,reps,"
+    "mean_s,median_s,min_s,max_s,stddev_s,p95_s,gflops,mflops,preprocess_max_s,"
+    "validation,relative_error,max_abs_error,checksum,memory_total_mib,memory_max_rank_mib,"
+    "breakdown,bcast_max_mean_s,compute_max_mean_s,reduce_max_mean_s,omp_proc_bind,omp_places,"
+    "cuda_device,cuda_threads,cuda_h2d_max_mean_s,cuda_kernel_max_mean_s,cuda_d2h_max_mean_s\n";
 static const char *raw_header =
     "label,M,N,k,P,Q,ranks,threads,kernel,implementation,generator,seed,repetition,"
     "total_max_s,bcast_max_s,compute_max_s,reduce_max_s\n";
+
+static const char *raw_header_cuda =
+    "label,M,N,k,P,Q,ranks,threads,kernel,implementation,generator,seed,repetition,"
+    "total_max_s,bcast_max_s,compute_max_s,reduce_max_s,"
+    "cuda_device,cuda_threads,cuda_h2d_max_s,cuda_kernel_max_s,cuda_d2h_max_s\n";
 
 void benchmark_run(const Grid *g, Workspace *w, const Options *o, Sample *samples)
 {
     for (int r=0; r<o->warmup; ++r) mvm_apply(g,w,o->k,o->kernel,NULL);
     for (int r=0; r<o->reps; ++r) {
-        double local[4]={0.0,0.0,0.0,0.0}, maximum[4];
+        double local[7]={0.0}, maximum[7];
         /* La barriera NON entra nel tempo. Ogni run parte dopo il warm-up. */
         MV_MPI(g->grid, MPI_Barrier(g->grid));
         double begin=MPI_Wtime();
         mvm_apply(g,w,o->k,o->kernel,o->breakdown ? local+1 : NULL);
         local[0]=MPI_Wtime()-begin;
+        local[4]=w->cuda_h2d_s;
+        local[5]=w->cuda_kernel_s;
+        local[6]=w->cuda_d2h_s;
         /* Raccogliamo i tempi dopo aver fermato il cronometro.
            Prima max sui processi, poi media sulle ripetizioni. */
-        MV_MPI(g->grid, MPI_Reduce(local,maximum,4,MPI_DOUBLE,MPI_MAX,g->root,g->grid));
+        MV_MPI(g->grid, MPI_Reduce(local,maximum,7,MPI_DOUBLE,MPI_MAX,g->root,g->grid));
         if (g->rank == g->root)
             samples[r]=(Sample){maximum[0],o->breakdown ? maximum[1] : NAN,
-                o->breakdown ? maximum[2] : NAN,o->breakdown ? maximum[3] : NAN};
+                o->breakdown ? maximum[2] : NAN,o->breakdown ? maximum[3] : NAN,
+                (o->kernel == KERNEL_CUDA_BASELINE || o->kernel == KERNEL_CUDA_BLOCK_PER_ROW || o->kernel == KERNEL_CUDA_SHARED_TILED) ? maximum[4] : NAN,
+                (o->kernel == KERNEL_CUDA_BASELINE || o->kernel == KERNEL_CUDA_BLOCK_PER_ROW || o->kernel == KERNEL_CUDA_SHARED_TILED) ? maximum[5] : NAN,
+                (o->kernel == KERNEL_CUDA_BASELINE || o->kernel == KERNEL_CUDA_BLOCK_PER_ROW || o->kernel == KERNEL_CUDA_SHARED_TILED) ? maximum[6] : NAN};
     }
 }
 
@@ -57,6 +74,11 @@ Statistics benchmark_statistics(const Sample *samples, int count, MPI_Comm comm)
         result.bcast_mean += samples[i].bcast/(double)count;
         result.compute_mean += samples[i].compute/(double)count;
         result.reduce_mean += samples[i].reduce/(double)count;
+        if (isfinite(samples[i].cuda_kernel)) {
+            result.cuda_h2d_mean += samples[i].cuda_h2d/(double)count;
+            result.cuda_kernel_mean += samples[i].cuda_kernel/(double)count;
+            result.cuda_d2h_mean += samples[i].cuda_d2h/(double)count;
+        }
     }
     result.stddev=count > 1 ? sqrt(m2/(double)(count-1)) : 0.0;
     qsort(ordered,(size_t)count,sizeof(double),compare_double);
@@ -68,12 +90,14 @@ Statistics benchmark_statistics(const Sample *samples, int count, MPI_Comm comm)
     return result;
 }
 
-FILE *benchmark_open_csv(const char *path, int raw, MPI_Comm comm)
+FILE *benchmark_open_csv(const char *path, int raw, const Options *o, MPI_Comm comm)
 {
     if (!path[0]) return NULL;
     FILE *file=fopen(path,"a+");
     if (file == NULL) mv_fail(comm,"Impossibile aprire %s: creare prima la cartella.",path);
-    const char *expected=raw ? raw_header : summary_header;
+    const int cuda = (o->kernel == KERNEL_CUDA_BASELINE || o->kernel == KERNEL_CUDA_BLOCK_PER_ROW || o->kernel == KERNEL_CUDA_SHARED_TILED);
+    const char *expected = raw ? (cuda ? raw_header_cuda : raw_header)
+                               : (cuda ? summary_header_cuda : summary_header);
     rewind(file);
     char actual[2048];
     if (fgets(actual,sizeof(actual),file)) {
@@ -121,7 +145,11 @@ void benchmark_write_summary(FILE *file, const Options *o, const Statistics *s,
         memory_total/1048576.0,memory_max/1048576.0,o->breakdown,
         s->bcast_mean,s->compute_mean,s->reduce_mean);
     csv_text(file,getenv("OMP_PROC_BIND")); fputc(',',file);
-    csv_text(file,getenv("OMP_PLACES")); fputc('\n',file);
+    csv_text(file,getenv("OMP_PLACES"));
+    if ((o->kernel == KERNEL_CUDA_BASELINE || o->kernel == KERNEL_CUDA_BLOCK_PER_ROW || o->kernel == KERNEL_CUDA_SHARED_TILED))
+        fprintf(file,",%d,%d,%.17g,%.17g,%.17g",o->cuda_device,o->cuda_threads,
+                s->cuda_h2d_mean,s->cuda_kernel_mean,s->cuda_d2h_mean);
+    fputc('\n',file);
 }
 
 void benchmark_write_samples(FILE *file, const Options *o, const Sample *samples)
@@ -129,7 +157,11 @@ void benchmark_write_samples(FILE *file, const Options *o, const Sample *samples
     if (file == NULL) return;
     for (int r=0; r<o->reps; ++r) {
         write_identity(file,o);
-        fprintf(file,",%d,%.17g,%.17g,%.17g,%.17g\n",r+1,samples[r].total,
+        fprintf(file,",%d,%.17g,%.17g,%.17g,%.17g",r+1,samples[r].total,
                 samples[r].bcast,samples[r].compute,samples[r].reduce);
+        if ((o->kernel == KERNEL_CUDA_BASELINE || o->kernel == KERNEL_CUDA_BLOCK_PER_ROW || o->kernel == KERNEL_CUDA_SHARED_TILED))
+            fprintf(file,",%d,%d,%.17g,%.17g,%.17g",o->cuda_device,o->cuda_threads,
+                    samples[r].cuda_h2d,samples[r].cuda_kernel,samples[r].cuda_d2h);
+        fputc('\n',file);
     }
 }

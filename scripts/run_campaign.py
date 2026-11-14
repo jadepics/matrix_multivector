@@ -83,8 +83,12 @@ def main():
                         default=configurations("1x1:1,1x1:4,1x4:1,2x2:1,4x1:1"))
     parser.add_argument(
         "--kernels",
-        default="baseline,simd,specialized,multirow2,multirow4,multirow4_simd,multirow4_simd_blocked,transposed_dot_simd,transposed_dot_simd_multiacc"
+        default="baseline,simd,specialized,multirow2,multirow4,multirow4_simd,multirow4_simd_blocked,transposed_dot_simd,transposed_dot_simd_multiacc,register_tiled"
     )
+    parser.add_argument("--omp-places", choices=("cores", "threads", "sockets"),
+                        help="Sovrascrive OMP_PLACES; default: ambiente o cores")
+    parser.add_argument("--omp-proc-bind", choices=("close", "spread", "true", "false"),
+                        help="Sovrascrive OMP_PROC_BIND; default: ambiente o close")
     parser.add_argument("--generator", choices=("formula", "random"), default="random")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--reps", type=int, default=30)
@@ -111,13 +115,14 @@ def main():
                     "multirow4_simd",
                     "multirow4_simd_blocked",
                     "transposed_dot_simd",
-                    "transposed_dot_simd_multiacc"
+                    "transposed_dot_simd_multiacc",
+                    "register_tiled"
             )
             for k in kernels
     ):
         parser.error(
             "Kernel ammessi, senza duplicati: "
-            "baseline,simd,specialized,multirow2,multirow4,multirow4_simd,multirow4_simd_blocked,transposed_dot_simd,transposed_dot_simd_multiacc"
+            "baseline,simd,specialized,multirow2,multirow4,multirow4_simd,multirow4_simd_blocked,transposed_dot_simd,transposed_dot_simd_multiacc,register_tiled"
         )
     if args.reps < 1 or args.warmup < 0 or args.trials < 1 or args.timeout < 1:
         parser.error("reps, trials e timeout devono essere positivi; warmup >= 0")
@@ -166,8 +171,14 @@ def main():
 
     output = Path(args.output).resolve()
     environment = os.environ.copy()
-    environment.setdefault("OMP_PROC_BIND", "close")
-    environment.setdefault("OMP_PLACES", "cores")
+    if args.omp_proc_bind:
+        environment["OMP_PROC_BIND"] = args.omp_proc_bind
+    else:
+        environment.setdefault("OMP_PROC_BIND", "close")
+    if args.omp_places:
+        environment["OMP_PLACES"] = args.omp_places
+    else:
+        environment.setdefault("OMP_PLACES", "cores")
     environment["OMP_DYNAMIC"] = "FALSE"
 
     def command_for(case, label, checking=False):

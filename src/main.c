@@ -84,6 +84,9 @@ int main(int argc, char **argv)
     workspace_create(&workspace,&grid,options.k);
     matgen_local(&grid,options.k,options.generator,options.seed,workspace.A,workspace.X);
     workspace_prepare_transposed(&grid,&workspace,options.k,options.kernel);
+    workspace_prepare_cuda(&grid,&workspace,options.k,options.kernel,
+                           options.cuda_device,options.cuda_threads,
+                           options.cuda_tile_m,options.cuda_tile_n,options.cuda_tile_k);
     double preprocessing=MPI_Wtime()-preprocessing_begin;
     double preprocess_max=0.0, memory_total=0.0, memory_max=0.0;
     MV_MPI(grid.grid,MPI_Reduce(&preprocessing,&preprocess_max,1,MPI_DOUBLE,MPI_MAX,grid.root,grid.grid));
@@ -101,8 +104,8 @@ int main(int argc, char **argv)
     FILE *summary=NULL, *raw=NULL;
     if (grid.rank == grid.root) {
         samples=mv_alloc((size_t)options.reps,sizeof(Sample),grid.grid);
-        summary=benchmark_open_csv(options.csv,0,grid.grid);
-        raw=benchmark_open_csv(options.samples,1,grid.grid);
+        summary=benchmark_open_csv(options.csv,0,&options,grid.grid);
+        raw=benchmark_open_csv(options.samples,1,&options,grid.grid);
     }
     benchmark_run(&grid,&workspace,&options,samples);
     double checksum=result_checksum(&grid,&workspace);
@@ -116,6 +119,16 @@ int main(int argc, char **argv)
             statistics.mean,operations/statistics.mean/1e9,statistics.median,statistics.stddev);
         printf("Ripetizioni=%d warmup=%d checksum=%.17g; validazione=%s\n",
             options.reps,options.warmup,checksum,validation.performed ? "PASS" : "non richiesta");
+        if (options.kernel == KERNEL_CUDA_BASELINE || options.kernel == KERNEL_CUDA_BLOCK_PER_ROW ||
+            options.kernel == KERNEL_CUDA_SHARED_TILED)
+            printf("CUDA device=%d, thread/blocco=%d, GPU H2D X=%.9g s, kernel FP64=%.9g s, D2H Y=%.9g s (medie dei massimi MPI)\n",
+                options.cuda_device,options.cuda_threads,
+                statistics.cuda_h2d_mean,statistics.cuda_kernel_mean,statistics.cuda_d2h_mean);
+        if (options.kernel == KERNEL_CUDA_SHARED_TILED)
+            printf("CUDA Shared tiled: BM=%d BN=%d BK=%d, shared memory/blocco=%zu byte\n",
+                options.cuda_tile_m,options.cuda_tile_n,options.cuda_tile_k,
+                ((size_t)options.cuda_tile_m * (size_t)(options.cuda_tile_n+1) +
+                 (size_t)options.cuda_tile_n * (size_t)options.cuda_tile_k)*sizeof(double));
         if (options.breakdown)
             printf("Media dei massimi per fase: Bcast=%.6g s, calcolo=%.6g s, Reduce=%.6g s\n",
                 statistics.bcast_mean,statistics.compute_mean,statistics.reduce_mean);

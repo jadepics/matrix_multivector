@@ -1,4 +1,6 @@
 #include "kernel.h"
+#include <stdio.h>
+#include <stdlib.h>
 
 /* Ogni thread scrive righe diverse di Y: non occorrono lock o atomiche.
    restrict specifica che A, X e Y sono buffer distinti. */
@@ -445,6 +447,16 @@ const char *kernel_name(Kernel kernel)
 
         case KERNEL_TRANSPOSED_DOT_SIMD_MULTIACC:
             return "transposed_dot_simd_multiacc";
+
+        case KERNEL_REGISTER_TILED:
+            return "register_tiled";
+
+        case KERNEL_CUDA_BASELINE:
+            return "cuda_baseline";
+        case KERNEL_CUDA_BLOCK_PER_ROW:
+            return "cuda_block_per_row";
+        case KERNEL_CUDA_SHARED_TILED:
+            return "cuda_shared_tiled";
     }
 
     return "unknown";
@@ -452,6 +464,17 @@ const char *kernel_name(Kernel kernel)
 
 const char *kernel_implementation(Kernel kernel, int k)
 {
+    if (kernel == KERNEL_REGISTER_TILED) {
+#if defined(__AVX512F__) && defined(__FMA__)
+        if (k <= 8) return "avx512_12x8";
+        if (k <= 16) return "avx512_8x16";
+        if (k <= 24) return "avx512_8x24";
+        if (k <= 32) return "avx512_6x32";
+        return "portable_k_gt_32";
+#else
+        return "portable_no_avx512";
+#endif
+    }
     if (kernel != KERNEL_SPECIALIZED) return kernel_name(kernel);
     switch (k) {
         case 3: return "fixed_k3";
@@ -467,6 +490,10 @@ void kernel_compute(Kernel kernel, size_t m, size_t n, int k,
                     const double *A, const double *X, double *Y)
 {
     if (kernel == KERNEL_BASELINE) { baseline(m,n,k,A,X,Y); return; }
+    if (kernel == KERNEL_REGISTER_TILED) {
+        kernel_register_tiled(m,n,k,A,X,Y);
+        return;
+    }
     if (kernel == KERNEL_TRANSPOSED_DOT_SIMD) {
         transposed_dot_simd(m, n, k, A, X, Y);
         return;
@@ -474,6 +501,11 @@ void kernel_compute(Kernel kernel, size_t m, size_t n, int k,
     if (kernel == KERNEL_TRANSPOSED_DOT_SIMD_MULTIACC) {
         transposed_dot_simd_multiacc(m, n, k, A, X, Y);
         return;
+    }
+    if (kernel == KERNEL_CUDA_BASELINE || kernel == KERNEL_CUDA_BLOCK_PER_ROW ||
+        kernel == KERNEL_CUDA_SHARED_TILED) {
+        fprintf(stderr, "I kernel CUDA vanno invocati tramite mvm_apply, non kernel_compute.\n");
+        abort();
     }
     if (kernel == KERNEL_MULTIROW2) {
         multirow(m, n, k, 2, A, X, Y);

@@ -7,6 +7,8 @@
 typedef struct {
     size_t M, N;
     int k, P, Q, threads, reps, warmup;
+    int cuda_threads, cuda_device; /* baseline/row: da CLI; tiled: tile_m*tile_k */
+    int cuda_tile_m, cuda_tile_n, cuda_tile_k; /* Shared tiled: BM, BN, BK */
     int check, breakdown, print_grid;
     double atol, rtol, check_max_flops;
     uint64_t seed;

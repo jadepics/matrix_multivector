@@ -1,5 +1,10 @@
 #include "mvm.h"
 #include "common.h"
+#ifdef MV_ENABLE_CUDA
+#include "cuda_baseline.h"
+#include "cuda_block_per_row.h"
+#include "cuda_shared_tiled.h"
+#endif
 
 #include <stdlib.h>
 
@@ -13,6 +18,8 @@ void workspace_create(Workspace *w, const Grid *g, int k)
     w->A = mv_alloc(a_count, sizeof(double), g->grid);
     w->X = mv_alloc(x_count, sizeof(double), g->grid);
     w->XT = NULL;
+    w->cuda = NULL;
+    w->cuda_h2d_s = w->cuda_kernel_s = w->cuda_d2h_s = 0.0;
     w->partial = mv_alloc(y_count, sizeof(double), g->grid);
     w->Y = g->pj == 0 ? mv_alloc(y_count, sizeof(double), g->grid) : NULL;
     w->memory_bytes = sizeof(double) * ((double)a_count + (double)x_count +
@@ -40,6 +47,32 @@ void workspace_prepare_transposed(const Grid *g, Workspace *w, int k, Kernel ker
         kernel_transpose_x(g->n_local, k, w->X, w->XT);
 }
 
+void workspace_prepare_cuda(const Grid *g, Workspace *w, int k, Kernel kernel,
+                            int cuda_device, int cuda_threads,
+                            int tile_m, int tile_n, int tile_k)
+{
+    if (kernel != KERNEL_CUDA_BASELINE && kernel != KERNEL_CUDA_BLOCK_PER_ROW &&
+        kernel != KERNEL_CUDA_SHARED_TILED) return;
+#ifdef MV_ENABLE_CUDA
+    char error[512] = {0};
+    if (kernel == KERNEL_CUDA_SHARED_TILED)
+        w->cuda = cuda_shared_tiled_create(g->m_local, g->n_local, k, w->A,
+                                          cuda_device, tile_m, tile_n, tile_k,
+                                          error, sizeof(error));
+    else if (kernel == KERNEL_CUDA_BLOCK_PER_ROW)
+        w->cuda = cuda_block_per_row_create(g->m_local, g->n_local, k, w->A,
+                                            cuda_device, cuda_threads, error, sizeof(error));
+    else
+        w->cuda = cuda_baseline_create(g->m_local, g->n_local, k, w->A,
+                                       cuda_device, cuda_threads, error, sizeof(error));
+    if (!w->cuda) mv_fail(g->grid,"Impossibile inizializzare CUDA: %s",error);
+#else
+    (void)w; (void)k; (void)cuda_device; (void)cuda_threads;
+    (void)tile_m; (void)tile_n; (void)tile_k;
+    mv_fail(g->grid,"Kernel CUDA non disponibile: ricompilare con MV_ENABLE_CUDA=ON.");
+#endif
+}
+
 void mvm_apply(const Grid *g, Workspace *w, int k, Kernel kernel, double *phases)
 {
     double begin = phases != NULL ? MPI_Wtime() : 0.0;
@@ -53,7 +86,32 @@ void mvm_apply(const Grid *g, Workspace *w, int k, Kernel kernel, double *phases
     }
     MV_MPI(g->col, MPI_Bcast(input, w->x_count, MPI_DOUBLE, g->col_root, g->col));
     double after_bcast = phases != NULL ? MPI_Wtime() : 0.0;
-    kernel_compute(kernel, g->m_local, g->n_local, k, w->A, input, w->partial);
+    if (kernel == KERNEL_CUDA_BASELINE || kernel == KERNEL_CUDA_BLOCK_PER_ROW ||
+        kernel == KERNEL_CUDA_SHARED_TILED) {
+#ifdef MV_ENABLE_CUDA
+        char error[512] = {0};
+        int success;
+        if (kernel == KERNEL_CUDA_SHARED_TILED)
+            success = cuda_shared_tiled_run(w->cuda, input, w->partial,
+                        &w->cuda_h2d_s, &w->cuda_kernel_s, &w->cuda_d2h_s,
+                        error, sizeof(error));
+        else if (kernel == KERNEL_CUDA_BLOCK_PER_ROW)
+            success = cuda_block_per_row_run(w->cuda, input, w->partial,
+                        &w->cuda_h2d_s, &w->cuda_kernel_s, &w->cuda_d2h_s,
+                        error, sizeof(error));
+        else
+            success = cuda_baseline_run(w->cuda, input, w->partial,
+                        &w->cuda_h2d_s, &w->cuda_kernel_s, &w->cuda_d2h_s,
+                        error, sizeof(error));
+        if (!w->cuda || !success)
+            mv_fail(g->grid,"Esecuzione %s fallita: %s",kernel_name(kernel),error);
+#else
+        mv_fail(g->grid,"Kernel CUDA non compilato.");
+#endif
+    } else {
+        w->cuda_h2d_s = w->cuda_kernel_s = w->cuda_d2h_s = 0.0;
+        kernel_compute(kernel, g->m_local, g->n_local, k, w->A, input, w->partial);
+    }
     double after_compute = phases != NULL ? MPI_Wtime() : 0.0;
     /* I contributi vengono sommati sulla riga; Y finale e' sulla colonna 0. */
     MV_MPI(g->row, MPI_Reduce(w->partial, w->Y, w->y_count, MPI_DOUBLE,
@@ -67,5 +125,8 @@ void mvm_apply(const Grid *g, Workspace *w, int k, Kernel kernel, double *phases
 
 void workspace_destroy(Workspace *w)
 {
+#ifdef MV_ENABLE_CUDA
+    cuda_baseline_destroy(w->cuda);
+#endif
     free(w->A); free(w->X); free(w->XT); free(w->partial); free(w->Y);
 }

@@ -30,7 +30,8 @@ int main(int argc, char **argv)
     const Kernel kernels[]={KERNEL_SPECIALIZED,KERNEL_MULTIROW2,KERNEL_MULTIROW4,
                             KERNEL_MULTIROW4_SIMD,KERNEL_MULTIROW4_SIMD_BLOCKED,
                             KERNEL_TRANSPOSED_DOT_SIMD,
-                            KERNEL_TRANSPOSED_DOT_SIMD_MULTIACC};
+                            KERNEL_TRANSPOSED_DOT_SIMD_MULTIACC,
+                            KERNEL_REGISTER_TILED};
     for (size_t t=0; t<sizeof(kernels)/sizeof(kernels[0]); ++t) {
         options.kernel=kernels[t];
         mvm_apply(&grid,&workspace,13,options.kernel,NULL);

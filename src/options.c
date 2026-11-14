@@ -34,7 +34,11 @@ int options_parse(int argc, char **argv, Options *o, char *error, size_t capacit
     *o = (Options){.M=256, .N=256, .k=3, .P=1, .Q=1, .threads=1,
         .reps=30, .warmup=3, .atol=1e-12, .rtol=1e-10,
         .check_max_flops=1e8, .seed=1,
+        .cuda_threads=256, .cuda_device=0,
+        // Configurazione globale selezionata dal tuning Quadro RTX 5000.
+        .cuda_tile_m=16, .cuda_tile_n=32, .cuda_tile_k=4,
         .kernel=KERNEL_SPECIALIZED, .generator=GENERATOR_RANDOM};
+    int cuda_threads_explicit = 0;
     for (int i = 1; i < argc; ++i) {
         const char *key = argv[i];
         if (!strcmp(key,"--help") || !strcmp(key,"-h")) return 1;
@@ -56,14 +60,26 @@ int options_parse(int argc, char **argv, Options *o, char *error, size_t capacit
             if (!unsigned_number(value,&o->seed)) goto invalid;
         } else if (!strcmp(key,"--k") || !strcmp(key,"--P") || !strcmp(key,"--Q") ||
                    !strcmp(key,"--threads") || !strcmp(key,"--reps") ||
-                   !strcmp(key,"--warmup")) {
+                   !strcmp(key,"--warmup") || !strcmp(key,"--cuda-threads") ||
+                   !strcmp(key,"--cuda-device") ||
+                   !strcmp(key,"--cuda-tile-m") || !strcmp(key,"--cuda-tile-n") ||
+                   !strcmp(key,"--cuda-tile-k")) {
             if (!unsigned_number(value,&number) || number > INT_MAX ||
-                (number == 0 && strcmp(key,"--warmup"))) goto invalid;
+                (number == 0 && strcmp(key,"--warmup") &&
+                 strcmp(key,"--cuda-device"))) goto invalid;
             if (!strcmp(key,"--k")) o->k=(int)number;
             else if (!strcmp(key,"--P")) o->P=(int)number;
             else if (!strcmp(key,"--Q")) o->Q=(int)number;
             else if (!strcmp(key,"--threads")) o->threads=(int)number;
             else if (!strcmp(key,"--reps")) o->reps=(int)number;
+            else if (!strcmp(key,"--cuda-threads")) {
+                o->cuda_threads = (int)number;
+                cuda_threads_explicit = 1;
+            }
+            else if (!strcmp(key,"--cuda-device")) o->cuda_device=(int)number;
+            else if (!strcmp(key,"--cuda-tile-m")) o->cuda_tile_m=(int)number;
+            else if (!strcmp(key,"--cuda-tile-n")) o->cuda_tile_n=(int)number;
+            else if (!strcmp(key,"--cuda-tile-k")) o->cuda_tile_k=(int)number;
             else o->warmup=(int)number;
         } else if (!strcmp(key,"--atol") || !strcmp(key,"--rtol") ||
                    !strcmp(key,"--check-max-flops")) {
@@ -85,6 +101,10 @@ int options_parse(int argc, char **argv, Options *o, char *error, size_t capacit
                        else if (!strcmp(value,"multirow4_simd_blocked")) o->kernel=KERNEL_MULTIROW4_SIMD_BLOCKED;
                        else if (!strcmp(value,"transposed_dot_simd")) o->kernel=KERNEL_TRANSPOSED_DOT_SIMD;
                        else if (!strcmp(value,"transposed_dot_simd_multiacc")) o->kernel=KERNEL_TRANSPOSED_DOT_SIMD_MULTIACC;
+                       else if (!strcmp(value,"register_tiled")) o->kernel=KERNEL_REGISTER_TILED;
+                       else if (!strcmp(value,"cuda_baseline")) o->kernel=KERNEL_CUDA_BASELINE;
+                       else if (!strcmp(value,"cuda_block_per_row")) o->kernel=KERNEL_CUDA_BLOCK_PER_ROW;
+                       else if (!strcmp(value,"cuda_shared_tiled")) o->kernel=KERNEL_CUDA_SHARED_TILED;
                        else goto invalid;
         } else if (!strcmp(key,"--generator")) {
             if (!strcmp(value,"formula")) o->generator=GENERATOR_FORMULA;
@@ -108,6 +128,40 @@ invalid:
         snprintf(error, capacity, "Valore non valido per %s: %s.", key, value);
         return -1;
     }
+    // Configurazione scelta dal tuning sulla Quadro RTX 5000:
+    // 16 warp per blocco = 512 thread.
+    if (o->kernel == KERNEL_CUDA_BLOCK_PER_ROW && !cuda_threads_explicit) {
+        o->cuda_threads = 512;
+    }
+    if (o->kernel == KERNEL_CUDA_SHARED_TILED) {
+        const int tm = o->cuda_tile_m, tn = o->cuda_tile_n, tk = o->cuda_tile_k;
+        const int allowed = (tm == 16 && tn == 32 && (tk == 4 || tk == 8 || tk == 16)) ||
+                            (tm == 16 && tn == 64 && tk == 8) ||
+                            (tm == 32 && tn == 64 && tk == 8);
+        if (!allowed) {
+            snprintf(error,capacity,"Tile non supportato: usare (16,32,4), (16,32,8), "
+                                    "(16,64,8), (32,64,8) o (16,32,16).");
+            return -1;
+        }
+        if (cuda_threads_explicit && o->cuda_threads != tm*tk) {
+            snprintf(error,capacity,"Per shared tiled --cuda-threads, se specificato, deve essere "
+                                    "uguale a --cuda-tile-m * --cuda-tile-k.");
+            return -1;
+        }
+        o->cuda_threads = tm*tk;
+    }
+    if (o->kernel == KERNEL_CUDA_BASELINE || o->kernel == KERNEL_CUDA_BLOCK_PER_ROW ||
+        o->kernel == KERNEL_CUDA_SHARED_TILED) {
+#ifndef MV_ENABLE_CUDA
+        snprintf(error,capacity,"I kernel CUDA richiedono compilazione con -DMV_ENABLE_CUDA=ON.");
+        return -1;
+#endif
+        if (o->cuda_threads != 64 && o->cuda_threads != 128 &&
+            o->cuda_threads != 256 && o->cuda_threads != 512) {
+            snprintf(error,capacity,"--cuda-threads accetta 64, 128, 256 oppure 512.");
+            return -1;
+        }
+    }
     if (o->generator == GENERATOR_EXAMPLE && (o->M != 3 || o->N != 4 || o->k != 3)) {
         snprintf(error, capacity, "Il generatore example richiede M=3, N=4, k=3.");
         return -1;
@@ -125,7 +179,12 @@ void options_help(const char *program)
         "  --M RIGHE --N COLONNE --k VETTORI  (default 256,256,3)\n"
         "  --P RIGHE_GRID --Q COLONNE_GRID    (default 1,1)\n"
         "  --threads T                       thread per processo, default 1\n"
-        "  --kernel baseline|simd|specialized|multirow2|multirow4|multirow4_simd|multirow4_simd_blocked|transposed_dot_simd|transposed_dot_simd_multiacc (default specialized)\n"
+        "  --cuda-threads T                  64/128/256/512; default baseline=256, block_per_row=512\n"
+        "  --cuda-tile-m BM                  righe tile Shared tiled, default 16\n"
+        "  --cuda-tile-n BN                  profondita' tile Shared tiled, default 32\n"
+        "  --cuda-tile-k BK                  colonne tile Shared tiled, default 4\n"        "  --cuda-device D                   indice GPU CUDA, default 0\n"
+        "  shared tiled: thread/blocco = BM*BK (default 128), geometrie nel documento CUDA_SHARED_TILED\n"
+        "  --kernel baseline|simd|specialized|multirow2|multirow4|multirow4_simd|multirow4_simd_blocked|transposed_dot_simd|transposed_dot_simd_multiacc|register_tiled|cuda_baseline|cuda_block_per_row|cuda_shared_tiled (default specialized)\n"
         "  --generator formula|random|example (default random)\n"
         "  --seed S                          seed ripetibile, default 1\n"
         "  --reps R --warmup W                default 30,3\n"
