@@ -1,6 +1,7 @@
 #include "validate.h"
 #include "common.h"
 #include "partition.h"
+#include "tensor_core_data.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -8,7 +9,8 @@
 
 Validation validate_result(const Grid *g, const Workspace *w, const Options *o)
 {
-    Validation result = {.performed=1, .passed=0};
+    const int tc=o->kernel == KERNEL_CUDA_TENSOR_CORE;
+    Validation result = {.performed=1, .passed=0, .max_normalized_error=NAN};
     double *gathered = NULL;
     /* Solo i processi della colonna 0 possiedono il risultato completo per riga. */
     if (g->pj == 0) {
@@ -29,8 +31,22 @@ Validation validate_result(const Grid *g, const Workspace *w, const Options *o)
             }
         }
         /* Questo Gatherv e' esclusivamente un controllo, MAI parte del benchmark. */
-        MV_MPI(g->col, MPI_Gatherv(w->Y, w->y_count, MPI_DOUBLE,
-                    gathered, counts, displacements, MPI_DOUBLE, g->col_root, g->col));
+        if (tc) {
+            float *gathered32=NULL;
+            if (g->rank==g->root)
+                gathered32=mv_alloc(mv_product(g->M,(size_t)o->k,g->grid),
+                                    sizeof(float),g->grid);
+            MV_MPI(g->col,MPI_Gatherv(w->Y32,w->y_count,MPI_FLOAT,
+                       gathered32,counts,displacements,MPI_FLOAT,g->col_root,g->col));
+            if (g->rank==g->root) {
+                size_t count=mv_product(g->M,(size_t)o->k,g->grid);
+                for (size_t z=0;z<count;z++) gathered[z]=(double)gathered32[z];
+                free(gathered32);
+            }
+        } else {
+            MV_MPI(g->col, MPI_Gatherv(w->Y, w->y_count, MPI_DOUBLE,
+                        gathered, counts, displacements, MPI_DOUBLE, g->col_root, g->col));
+        }
         free(counts); free(displacements);
     }
 
@@ -44,13 +60,15 @@ Validation validate_result(const Grid *g, const Workspace *w, const Options *o)
         double *reference=mv_alloc(y_count,sizeof(double),g->grid);
         for (size_t i=0; i<o->M; ++i)
             for (size_t j=0; j<o->N; ++j)
-                A[i*o->N+j]=matgen_a(o->generator,o->seed,i,j);
+                A[i*o->N+j]=tc ? tc_half_to_double(tc_generate_a(o->generator,o->seed,i,j))
+                                 : matgen_a(o->generator,o->seed,i,j);
         for (size_t j=0; j<o->N; ++j)
             for (int c=0; c<o->k; ++c)
-                X[j*(size_t)o->k+(size_t)c]=matgen_x(o->generator,o->seed,j,c);
+                X[j*(size_t)o->k+(size_t)c]=tc ? tc_half_to_double(tc_generate_x(o->generator,o->seed,j,c))
+                                            : matgen_x(o->generator,o->seed,j,c);
         serial_compute(o->M,o->N,o->k,A,X,reference);
 
-        double difference_norm=0.0, reference_norm=0.0, max_error=0.0;
+        double difference_norm=0.0, reference_norm=0.0, max_error=0.0, max_normalized=0.0;
         int finite=1;
         for (size_t z=0; z<y_count; ++z) {
             if (!isfinite(gathered[z]) || !isfinite(reference[z])) {
@@ -61,8 +79,12 @@ Validation validate_result(const Grid *g, const Workspace *w, const Options *o)
             difference_norm=hypot(difference_norm,difference);
             reference_norm=hypot(reference_norm,reference[z]);
             if (difference > max_error) max_error=difference;
+            double normalized=difference/fmax(1.0,fabs(reference[z]));
+            if (normalized>max_normalized) max_normalized=normalized;
         }
-        result.passed=finite && difference_norm <= o->atol + o->rtol*reference_norm;
+        result.passed=finite && difference_norm <= o->atol + o->rtol*reference_norm
+                         && (!tc || max_normalized<=o->tc_max_norm_error);
+        result.max_normalized_error=finite ? max_normalized : INFINITY;
         result.relative_error=reference_norm > 0.0 ? difference_norm/reference_norm
                               : difference_norm == 0.0 ? 0.0 : INFINITY;
         result.max_abs_error=finite ? max_error : INFINITY;
@@ -72,13 +94,16 @@ Validation validate_result(const Grid *g, const Workspace *w, const Options *o)
             for (size_t z=0; z<9; ++z)
                 if (gathered[z] != expected[z]) result.passed=0;
         }
-        fprintf(stderr,"Validazione seriale: %s, errore relativo=%.3e, massimo assoluto=%.3e\n",
-                result.passed ? "PASS" : "FAIL",result.relative_error,result.max_abs_error);
+        fprintf(stderr,"Validazione seriale: %s, errore relativo=%.3e, massimo assoluto=%.3e, "
+                       "massimo normalizzato=%.3e\n",
+                result.passed ? "PASS" : "FAIL",result.relative_error,result.max_abs_error,
+                result.max_normalized_error);
         free(A); free(X); free(reference); free(gathered);
     }
     MV_MPI(g->grid, MPI_Bcast(&result.passed,1,MPI_INT,g->root,g->grid));
     MV_MPI(g->grid, MPI_Bcast(&result.relative_error,1,MPI_DOUBLE,g->root,g->grid));
     MV_MPI(g->grid, MPI_Bcast(&result.max_abs_error,1,MPI_DOUBLE,g->root,g->grid));
+    MV_MPI(g->grid, MPI_Bcast(&result.max_normalized_error,1,MPI_DOUBLE,g->root,g->grid));
     return result;
 }
 
@@ -86,7 +111,8 @@ double result_checksum(const Grid *g, const Workspace *w)
 {
     double local=0.0, global=0.0;
     if (g->pj == 0)
-        for (int z=0; z<w->y_count; ++z) local += w->Y[z];
+        for (int z=0; z<w->y_count; ++z)
+            local += w->Y32 ? (double)w->Y32[z] : w->Y[z];
     MV_MPI(g->grid, MPI_Reduce(&local,&global,1,MPI_DOUBLE,MPI_SUM,g->root,g->grid));
     return global;
 }

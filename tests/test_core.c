@@ -17,7 +17,9 @@ static void compute_checked(Kernel kernel, size_t m, size_t n, int k,
                             const double *A, const double *X, double *Y)
 {
     if (kernel != KERNEL_TRANSPOSED_DOT_SIMD &&
-        kernel != KERNEL_TRANSPOSED_DOT_SIMD_MULTIACC) {
+        kernel != KERNEL_TRANSPOSED_DOT_SIMD_MULTIACC &&
+        kernel != KERNEL_TRANSPOSED_DOT_SIMD_MULTIROW2 &&
+        kernel != KERNEL_TRANSPOSED_DOT_SIMD_MULTIROW4) {
         kernel_compute(kernel, m, n, k, A, X, Y);
         return;
     }
@@ -53,7 +55,7 @@ int main(int argc, char **argv)
     double Y[9];
     serial_compute(3,4,3,A,X,Y);
     for (size_t z=0; z<9; ++z) CHECK(Y[z] == expected[z]);
-    for (Kernel kernel=KERNEL_BASELINE; kernel<=KERNEL_REGISTER_TILED; ++kernel) {
+    for (Kernel kernel=KERNEL_BASELINE; kernel<=KERNEL_REGISTER_TILED_CACHE; ++kernel) {
         compute_checked(kernel,3,4,3,A,X,Y);
         for (size_t z=0; z<9; ++z) CHECK(Y[z] == expected[z]);
         /* Una seconda invocazione deve sovrascrivere Y, non accumularvi. */
@@ -70,7 +72,7 @@ int main(int argc, char **argv)
         for (size_t j=0; j<5; ++j)
             for (int c=0; c<k; ++c) x[j*(size_t)k+(size_t)c]=matgen_x(GENERATOR_RANDOM,99,j,c);
         serial_compute(7,5,k,a,x,reference);
-        for (Kernel kernel=KERNEL_BASELINE; kernel<=KERNEL_REGISTER_TILED; ++kernel) {
+        for (Kernel kernel=KERNEL_BASELINE; kernel<=KERNEL_REGISTER_TILED_CACHE; ++kernel) {
             compute_checked(kernel,7,5,k,a,x,output);
             for (size_t z=0; z<7*(size_t)k; ++z)
                 CHECK(isfinite(output[z]) && fabs(output[z]-reference[z]) <= 1e-12);
@@ -96,7 +98,7 @@ int main(int argc, char **argv)
                     for (int c=0; c<k; ++c)
                         x[j*(size_t)k+(size_t)c]=matgen_x(GENERATOR_RANDOM,123,j,c);
                 serial_compute(m,n,k,a,x,reference);
-                for (Kernel kernel=KERNEL_MULTIROW2; kernel<=KERNEL_REGISTER_TILED; ++kernel) {
+                for (Kernel kernel=KERNEL_MULTIROW2; kernel<=KERNEL_REGISTER_TILED_CACHE; ++kernel) {
                     for (size_t z=0; z<m*(size_t)k; ++z) output[z]=789.0;
                     output[m*(size_t)k]=4567.0;
                     for (int repeat=0; repeat<2; ++repeat) {

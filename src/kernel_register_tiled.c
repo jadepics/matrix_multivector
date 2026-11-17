@@ -49,7 +49,22 @@ static inline __mmask8 tail_mask(int remaining)
     return (__mmask8)((1u << (unsigned)remaining) - 1u);
 }
 
-#define R6(OP) OP(0) OP(1) OP(2) OP(3) OP(4) OP(5)
+/* Il tuning cambia solo il numero di righe per i casi k=17..32.
+   I default conservano esattamente la versione misurata in precedenza. */
+#ifndef MV_REGISTER_ROWS_24
+#define MV_REGISTER_ROWS_24 8
+#endif
+#ifndef MV_REGISTER_ROWS_32
+#define MV_REGISTER_ROWS_32 6
+#endif
+#if MV_REGISTER_ROWS_24 < 4 || MV_REGISTER_ROWS_24 > 8 || MV_REGISTER_ROWS_32 < 4 || MV_REGISTER_ROWS_32 > 8
+#error "Le dimensioni del register tiling devono essere comprese tra 4 e 8 righe"
+#endif
+
+#define R4(OP) OP(0) OP(1) OP(2) OP(3)
+#define R5(OP) R4(OP) OP(4)
+#define R6(OP) R5(OP) OP(5)
+#define R7(OP) R6(OP) OP(6)
 #define R8(OP) R6(OP) OP(6) OP(7)
 #define R12(OP) R8(OP) OP(8) OP(9) OP(10) OP(11)
 
@@ -81,7 +96,7 @@ static inline __mmask8 tail_mask(int remaining)
  * lungo l'intero ciclo j, senza vettori intermedi in stack.
  */
 #define DEFINE_TILE(FUNC, ROWCOUNT, ROWMACRO, VECS) \
-static void FUNC(size_t m, size_t n, int k, \
+static void __attribute__((unused)) FUNC(size_t m, size_t n, int k, \
                  const double *restrict A, const double *restrict X, \
                  double *restrict Y) \
 { \
@@ -111,7 +126,25 @@ static void FUNC(size_t m, size_t n, int k, \
 DEFINE_TILE(register_tile_12x8,  12, R12, 1)
 DEFINE_TILE(register_tile_8x16,   8, R8,  2)
 DEFINE_TILE(register_tile_8x24,   8, R8,  3)
+DEFINE_TILE(register_tile_4x24,   4, R4,  3)
+DEFINE_TILE(register_tile_5x24,   5, R5,  3)
+DEFINE_TILE(register_tile_6x24,   6, R6,  3)
+DEFINE_TILE(register_tile_7x24,   7, R7,  3)
+/* La variante 8x24 e' gia' definita sopra. */
+
+DEFINE_TILE(register_tile_4x32,   4, R4,  4)
+DEFINE_TILE(register_tile_5x32,   5, R5,  4)
 DEFINE_TILE(register_tile_6x32,   6, R6,  4)
+DEFINE_TILE(register_tile_7x32,   7, R7,  4)
+DEFINE_TILE(register_tile_8x32,   8, R8,  4)
+
+/* Evitiamo dispatch runtime nel ciclo caldo: la scelta e' a compilazione.
+   Le varianti da 7/8 righe per k=32 sono volutamente sperimentali:
+   28/32 accumulatori possono causare spilling (controllare objdump/perf). */
+#define MV_CHOOSE24_(R) register_tile_##R##x24
+#define MV_CHOOSE24(R) MV_CHOOSE24_(R)
+#define MV_CHOOSE32_(R) register_tile_##R##x32
+#define MV_CHOOSE32(R) MV_CHOOSE32_(R)
 
 void kernel_register_tiled(size_t m, size_t n, int k,
                            const double *restrict A,
@@ -120,8 +153,8 @@ void kernel_register_tiled(size_t m, size_t n, int k,
 {
     if (k <= 8) register_tile_12x8(m,n,k,A,X,Y);
     else if (k <= 16) register_tile_8x16(m,n,k,A,X,Y);
-    else if (k <= 24) register_tile_8x24(m,n,k,A,X,Y);
-    else if (k <= 32) register_tile_6x32(m,n,k,A,X,Y);
+    else if (k <= 24) MV_CHOOSE24(MV_REGISTER_ROWS_24)(m,n,k,A,X,Y);
+    else if (k <= 32) MV_CHOOSE32(MV_REGISTER_ROWS_32)(m,n,k,A,X,Y);
     else {
         /* Per k>32 conserviamo la generalita' con il kernel SIMD. */
         #pragma omp parallel for schedule(static)

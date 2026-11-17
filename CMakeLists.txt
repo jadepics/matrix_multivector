@@ -24,7 +24,7 @@ if(MV_ENABLE_CUDA)
     enable_language(CUDA)
     find_package(CUDAToolkit REQUIRED)
     # Quadro RTX 5000 = Turing / sm_75. Non dipendere dal default di nvcc.
-    add_library(mvcuda STATIC src/cuda_baseline.cu src/cuda_block_per_row.cu src/cuda_shared_tiled.cu)
+    add_library(mvcuda STATIC src/cuda_baseline.cu src/cuda_block_per_row.cu src/cuda_shared_tiled.cu src/cuda_tensor_core.cu)
     target_include_directories(mvcuda PUBLIC include)
     target_link_libraries(mvcuda PUBLIC CUDA::cudart)
     set_target_properties(mvcuda PROPERTIES CUDA_STANDARD 14
@@ -47,9 +47,41 @@ if(MV_BLOCK_TUNING)
 endif()
 
 
+# Tuning riproducibile (punto 1). I default sono le misure precedenti:
+# 8 righe per 17<=k<=24 e 6 righe per 25<=k<=32.
+option(MV_REGISTER_TUNING "Permetti register tile sperimentali 4..8" OFF)
+if(MV_REGISTER_TUNING)
+    set(MV_REGISTER_ROWS_24 "8" CACHE STRING "Righe per k=17..24")
+    set(MV_REGISTER_ROWS_32 "6" CACHE STRING "Righe per k=25..32")
+    foreach(parameter IN ITEMS MV_REGISTER_ROWS_24 MV_REGISTER_ROWS_32)
+        if(NOT "${${parameter}}" MATCHES "^[4-8]$")
+            message(FATAL_ERROR "${parameter} richiede un intero tra 4 e 8")
+        endif()
+    endforeach()
+endif()
+
+# Pannelli M x N per il cache tiling (punto 4), separati dal blocking 256x32.
+option(MV_CACHE_TUNING "Permetti cache tile sperimentali" OFF)
+if(MV_CACHE_TUNING)
+    set(MV_CACHE_TILE_M "16" CACHE STRING "Righe del pannello cache")
+    set(MV_CACHE_TILE_N "64" CACHE STRING "Colonne N del pannello cache")
+    if(NOT "${MV_CACHE_TILE_M}" MATCHES "^[1-9][0-9]*$" OR
+       MV_CACHE_TILE_M LESS 4 OR MV_CACHE_TILE_M GREATER 64)
+        message(FATAL_ERROR "MV_CACHE_TILE_M richiede un intero tra 4 e 64")
+    endif()
+    math(EXPR MV_CACHE_REMAINDER "${MV_CACHE_TILE_M} % 4")
+    if(NOT MV_CACHE_REMAINDER EQUAL 0)
+        message(FATAL_ERROR "MV_CACHE_TILE_M deve essere multiplo di 4")
+    endif()
+    if(NOT "${MV_CACHE_TILE_N}" MATCHES "^[1-9][0-9]*$")
+        message(FATAL_ERROR "MV_CACHE_TILE_N deve essere positivo")
+    endif()
+endif()
+
 add_library(mvcore
-    src/common.c src/partition.c src/grid.c src/matgen.c
-    src/kernel.c src/kernel_register_tiled.c src/serial.c src/mvm.c src/options.c
+    src/common.c src/partition.c src/grid.c src/matgen.c src/tensor_core_data.c
+    src/kernel.c src/kernel_register_tiled.c src/kernel_register_cache.c
+    src/kernel_transposed_multirow.c src/serial.c src/mvm.c src/options.c
     src/validate.c src/benchmark.c)
 target_include_directories(mvcore PUBLIC include)
 target_link_libraries(mvcore PUBLIC MPI::MPI_C OpenMP::OpenMP_C m)
@@ -67,6 +99,17 @@ if(MV_BLOCK_TUNING)
 endif()
 
 
+if(MV_REGISTER_TUNING)
+    target_compile_definitions(mvcore PRIVATE
+        MV_REGISTER_ROWS_24=${MV_REGISTER_ROWS_24}
+        MV_REGISTER_ROWS_32=${MV_REGISTER_ROWS_32})
+endif()
+if(MV_CACHE_TUNING)
+    target_compile_definitions(mvcore PRIVATE
+        MV_CACHE_TILE_M=${MV_CACHE_TILE_M}
+        MV_CACHE_TILE_N=${MV_CACHE_TILE_N})
+endif()
+
 if(MV_NATIVE)
     if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(mvcore PRIVATE -march=native)
@@ -79,7 +122,8 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     set_source_files_properties(src/serial.c PROPERTIES
         COMPILE_OPTIONS "-fno-tree-vectorize;-ffp-contract=off")
     if(MV_VECTOR_REPORT)
-        set_source_files_properties(src/kernel.c PROPERTIES
+        set_source_files_properties(src/kernel.c src/kernel_register_tiled.c
+            src/kernel_register_cache.c src/kernel_transposed_multirow.c PROPERTIES
             COMPILE_OPTIONS "-fopt-info-vec-optimized;-fopt-info-vec-missed")
     endif()
 elseif(MV_VECTOR_REPORT)
@@ -97,18 +141,45 @@ target_compile_options(mvm PRIVATE -Wall -Wextra -Wpedantic)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(test_tensor_core_options tests/test_tensor_core_options.c)
+    target_link_libraries(test_tensor_core_options PRIVATE mvcore)
+    add_test(NAME tensor_core_options COMMAND test_tensor_core_options)
+    add_executable(test_tensor_core_data tests/test_tensor_core_data.c)
+    target_link_libraries(test_tensor_core_data PRIVATE mvcore)
+    add_test(NAME tensor_core_data COMMAND test_tensor_core_data)
     add_executable(test_register_tiled tests/test_register_tiled.c)
     target_link_libraries(test_register_tiled PRIVATE mvcore)
     target_compile_options(test_register_tiled PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME register_tiled COMMAND test_register_tiled)
     set_tests_properties(register_tiled PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=2" TIMEOUT 120)
 
+    add_executable(test_memory_kernels tests/test_memory_kernels.c)
+    target_link_libraries(test_memory_kernels PRIVATE mvcore)
+    target_compile_options(test_memory_kernels PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME memory_kernels COMMAND test_memory_kernels)
+    set_tests_properties(memory_kernels PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=2" TIMEOUT 180)
+
     add_executable(test_core tests/test_core.c)
     target_link_libraries(test_core PRIVATE mvcore)
     target_compile_options(test_core PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME core COMMAND test_core)
     set_tests_properties(core PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=2")
+    # Q=1 non esegue MPI_Reduce, ma condivide il buffer locale con Y.
+    # Controllo sia il nuovo percorso che la riduzione per Q>1.
+    add_executable(test_q1_reduce tests/test_q1_reduce.c)
+    target_link_libraries(test_q1_reduce PRIVATE mvcore)
+    target_compile_options(test_q1_reduce PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME q1_reduce_single COMMAND test_q1_reduce)
+    set_tests_properties(q1_reduce_single PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=2" TIMEOUT 60)
     if(MPIEXEC_EXECUTABLE)
+        add_test(NAME q1_reduce_mpi_2
+            COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2
+                ${MPIEXEC_PREFLAGS} $<TARGET_FILE:test_q1_reduce> ${MPIEXEC_POSTFLAGS} row)
+        add_test(NAME q2_reduce_control
+            COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2
+                ${MPIEXEC_PREFLAGS} $<TARGET_FILE:test_q1_reduce> ${MPIEXEC_POSTFLAGS} column)
+        set_tests_properties(q1_reduce_mpi_2 q2_reduce_control PROPERTIES
+            PROCESSORS 2 TIMEOUT 60 ENVIRONMENT "OMP_NUM_THREADS=2")
         add_executable(test_reordered tests/test_reordered.c)
         target_link_libraries(test_reordered PRIVATE mvcore)
         target_compile_options(test_reordered PRIVATE -Wall -Wextra -Wpedantic)
@@ -143,6 +214,13 @@ if(BUILD_TESTING)
                     --kernel cuda_shared_tiled --cuda-tile-m 16 --cuda-tile-n 64 --cuda-tile-k 8
                     --warmup 1 --reps 3 --check)
             set_tests_properties(mpi_cuda_shared_tiled_uneven PROPERTIES PROCESSORS 4 TIMEOUT 120)
+            add_test(NAME mpi_cuda_tensor_core_uneven
+                COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 4
+                    ${MPIEXEC_PREFLAGS} $<TARGET_FILE:mvm> ${MPIEXEC_POSTFLAGS}
+                    --M 11 --N 13 --k 37 --P 2 --Q 2 --threads 1
+                    --kernel cuda_tensor_core --generator random
+                    --warmup 1 --reps 3 --check)
+            set_tests_properties(mpi_cuda_tensor_core_uneven PROPERTIES PROCESSORS 4 TIMEOUT 120)
         endif()
     endif()
     if(MV_ENABLE_CUDA)
@@ -156,6 +234,11 @@ if(BUILD_TESTING)
         target_compile_options(test_cuda_block_per_row PRIVATE -Wall -Wextra -Wpedantic)
         add_test(NAME cuda_block_per_row COMMAND test_cuda_block_per_row)
         set_tests_properties(cuda_block_per_row PROPERTIES TIMEOUT 120)
+        add_executable(test_cuda_tensor_core tests/test_cuda_tensor_core.c)
+        target_link_libraries(test_cuda_tensor_core PRIVATE mvcore)
+        target_compile_options(test_cuda_tensor_core PRIVATE -Wall -Wextra -Wpedantic)
+        add_test(NAME cuda_tensor_core COMMAND test_cuda_tensor_core)
+        set_tests_properties(cuda_tensor_core PROPERTIES TIMEOUT 120)
         add_executable(test_cuda_shared_tiled tests/test_cuda_shared_tiled.c)
         target_link_libraries(test_cuda_shared_tiled PRIVATE mvcore)
         target_compile_options(test_cuda_shared_tiled PRIVATE -Wall -Wextra -Wpedantic)

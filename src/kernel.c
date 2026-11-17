@@ -305,6 +305,75 @@ static void multirow4_simd_blocked(size_t m, size_t n, int k,
     }
 }
 
+/* Variante del blocking con accumulatori vivi attraverso TUTTI i blocchi N.
+   L'ordine e' gruppo righe -> blocco k -> blocchi N -> j -> c:
+   si evita il caricamento/salvataggio intermedio di Y ad ogni blocco N.
+   I risultati vengono scritti una sola volta, anche nelle invocazioni ripetute.
+   Non si assume che il compilatore mantenga tutti gli array nei registri:
+   la verifica di eventuali spill richiede il disassemblato. */
+static void multirow4_simd_blocked_acc(size_t m, size_t n, int k,
+                                       const double *restrict A,
+                                       const double *restrict X,
+                                       double *restrict Y)
+{
+    enum { BLOCK_N = MV_BLOCK_N, BLOCK_K = MV_BLOCK_K };
+    const size_t width = (size_t)k;
+    const size_t groups = m / 4 + (m % 4 != 0);
+    #pragma omp parallel for schedule(static)
+    for (size_t group = 0; group < groups; ++group) {
+        const size_t first = group * 4;
+        if (m - first < 4) {
+            for (size_t i = first; i < m; ++i) {
+                double *restrict y = Y + i * width;
+                #pragma omp simd
+                for (int c = 0; c < k; ++c) y[c] = 0.0;
+                for (size_t j = 0; j < n; ++j) {
+                    const double av = A[i*n+j];
+                    const double *restrict x = X+j*width;
+                    #pragma omp simd
+                    for (int c = 0; c < k; ++c) y[c] += av*x[c];
+                }
+            }
+            continue;
+        }
+        const double *restrict a0 = A + first*n;
+        const double *restrict a1 = a0+n;
+        const double *restrict a2 = a1+n;
+        const double *restrict a3 = a2+n;
+        double *restrict y0 = Y + first*width;
+        double *restrict y1 = y0+width;
+        double *restrict y2 = y1+width;
+        double *restrict y3 = y2+width;
+        for (size_t cb = 0; cb < width; cb += BLOCK_K) {
+            const size_t cols = width-cb < BLOCK_K ? width-cb : BLOCK_K;
+            double s0[BLOCK_K],s1[BLOCK_K],s2[BLOCK_K],s3[BLOCK_K];
+            #pragma omp simd
+            for (size_t c = 0; c < cols; ++c)
+                s0[c]=s1[c]=s2[c]=s3[c]=0.0;
+            for (size_t nb = 0; nb < n; nb += BLOCK_N) {
+                const size_t end = n-nb < BLOCK_N ? n : nb+BLOCK_N;
+                for (size_t j = nb; j < end; ++j) {
+                    const double *restrict x = X+j*width+cb;
+                    const double v0=a0[j],v1=a1[j],v2=a2[j],v3=a3[j];
+                    #pragma omp simd
+                    for (size_t c = 0; c < cols; ++c) {
+                        const double xv=x[c];
+                        s0[c] += v0*xv;
+                        s1[c] += v1*xv;
+                        s2[c] += v2*xv;
+                        s3[c] += v3*xv;
+                    }
+                }
+            }
+            #pragma omp simd
+            for (size_t c = 0; c < cols; ++c) {
+                y0[cb+c]=s0[c];y1[cb+c]=s1[c];
+                y2[cb+c]=s2[c];y3[cb+c]=s3[c];
+            }
+        }
+    }
+}
+
 /* La trasposizione avviene solo nella preparazione, non a ogni prodotto.
    La copia XT memorizza ogni colonna del multivettore in modo contiguo. */
 void kernel_transpose_x(size_t n, int k, const double *restrict X,
@@ -442,6 +511,14 @@ const char *kernel_name(Kernel kernel)
         case KERNEL_MULTIROW4_SIMD_BLOCKED:
             return "multirow4_simd_blocked";
 
+        case KERNEL_MULTIROW4_SIMD_BLOCKED_ACC:
+            return "multirow4_simd_blocked_acc";
+        case KERNEL_REGISTER_TILED_CACHE:
+            return "register_tiled_cache";
+        case KERNEL_TRANSPOSED_DOT_SIMD_MULTIROW2:
+            return "transposed_dot_simd_multirow2";
+        case KERNEL_TRANSPOSED_DOT_SIMD_MULTIROW4:
+            return "transposed_dot_simd_multirow4";
         case KERNEL_TRANSPOSED_DOT_SIMD:
             return "transposed_dot_simd";
 
@@ -457,10 +534,28 @@ const char *kernel_name(Kernel kernel)
             return "cuda_block_per_row";
         case KERNEL_CUDA_SHARED_TILED:
             return "cuda_shared_tiled";
+        case KERNEL_CUDA_TENSOR_CORE:
+            return "cuda_tensor_core";
     }
 
     return "unknown";
 }
+
+/* Report fedele alla dimensione di tile scelta in compilazione. */
+#ifndef MV_REGISTER_ROWS_24
+#define MV_REGISTER_ROWS_24 8
+#endif
+#ifndef MV_REGISTER_ROWS_32
+#define MV_REGISTER_ROWS_32 6
+#endif
+#ifndef MV_CACHE_TILE_M
+#define MV_CACHE_TILE_M 16
+#endif
+#ifndef MV_CACHE_TILE_N
+#define MV_CACHE_TILE_N 64
+#endif
+#define MV_STR_(x) #x
+#define MV_STR(x) MV_STR_(x)
 
 const char *kernel_implementation(Kernel kernel, int k)
 {
@@ -468,11 +563,26 @@ const char *kernel_implementation(Kernel kernel, int k)
 #if defined(__AVX512F__) && defined(__FMA__)
         if (k <= 8) return "avx512_12x8";
         if (k <= 16) return "avx512_8x16";
-        if (k <= 24) return "avx512_8x24";
-        if (k <= 32) return "avx512_6x32";
+        if (k <= 24) return "avx512_" MV_STR(MV_REGISTER_ROWS_24) "x24";
+        if (k <= 32) return "avx512_" MV_STR(MV_REGISTER_ROWS_32) "x32";
         return "portable_k_gt_32";
 #else
         return "portable_no_avx512";
+#endif
+    }
+    if (kernel == KERNEL_REGISTER_TILED_CACHE) {
+#if defined(__AVX512F__) && defined(__FMA__)
+        return k<=32 ? "avx512_cache_m" MV_STR(MV_CACHE_TILE_M) "_n" MV_STR(MV_CACHE_TILE_N) : "register_fallback_k_gt_32";
+#else
+        return "portable_no_avx512";
+#endif
+    }
+    if (kernel == KERNEL_TRANSPOSED_DOT_SIMD_MULTIROW2 ||
+        kernel == KERNEL_TRANSPOSED_DOT_SIMD_MULTIROW4) {
+#if defined(__AVX512F__) && defined(__FMA__)
+        return kernel == KERNEL_TRANSPOSED_DOT_SIMD_MULTIROW2 ? "avx512_2rows_4columns" : "avx512_4rows_4columns";
+#else
+        return "portable_multirow";
 #endif
     }
     if (kernel != KERNEL_SPECIALIZED) return kernel_name(kernel);
@@ -494,6 +604,18 @@ void kernel_compute(Kernel kernel, size_t m, size_t n, int k,
         kernel_register_tiled(m,n,k,A,X,Y);
         return;
     }
+    if (kernel == KERNEL_REGISTER_TILED_CACHE) {
+        kernel_register_tiled_cache(m,n,k,A,X,Y);
+        return;
+    }
+    if (kernel == KERNEL_TRANSPOSED_DOT_SIMD_MULTIROW2) {
+        kernel_transposed_multirow2(m,n,k,A,X,Y);
+        return;
+    }
+    if (kernel == KERNEL_TRANSPOSED_DOT_SIMD_MULTIROW4) {
+        kernel_transposed_multirow4(m,n,k,A,X,Y);
+        return;
+    }
     if (kernel == KERNEL_TRANSPOSED_DOT_SIMD) {
         transposed_dot_simd(m, n, k, A, X, Y);
         return;
@@ -503,7 +625,7 @@ void kernel_compute(Kernel kernel, size_t m, size_t n, int k,
         return;
     }
     if (kernel == KERNEL_CUDA_BASELINE || kernel == KERNEL_CUDA_BLOCK_PER_ROW ||
-        kernel == KERNEL_CUDA_SHARED_TILED) {
+        kernel == KERNEL_CUDA_SHARED_TILED || kernel == KERNEL_CUDA_TENSOR_CORE) {
         fprintf(stderr, "I kernel CUDA vanno invocati tramite mvm_apply, non kernel_compute.\n");
         abort();
     }
@@ -522,6 +644,10 @@ void kernel_compute(Kernel kernel, size_t m, size_t n, int k,
     }
     if (kernel == KERNEL_MULTIROW4_SIMD_BLOCKED) {
         multirow4_simd_blocked(m, n, k, A, X, Y);
+        return;
+    }
+    if (kernel == KERNEL_MULTIROW4_SIMD_BLOCKED_ACC) {
+        multirow4_simd_blocked_acc(m, n, k, A, X, Y);
         return;
     }
     if (kernel == KERNEL_SPECIALIZED) {

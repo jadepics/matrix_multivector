@@ -31,7 +31,11 @@ int main(int argc, char **argv)
                             KERNEL_MULTIROW4_SIMD,KERNEL_MULTIROW4_SIMD_BLOCKED,
                             KERNEL_TRANSPOSED_DOT_SIMD,
                             KERNEL_TRANSPOSED_DOT_SIMD_MULTIACC,
-                            KERNEL_REGISTER_TILED};
+                            KERNEL_REGISTER_TILED,
+                            KERNEL_REGISTER_TILED_CACHE,
+                            KERNEL_MULTIROW4_SIMD_BLOCKED_ACC,
+                            KERNEL_TRANSPOSED_DOT_SIMD_MULTIROW2,
+                            KERNEL_TRANSPOSED_DOT_SIMD_MULTIROW4};
     for (size_t t=0; t<sizeof(kernels)/sizeof(kernels[0]); ++t) {
         options.kernel=kernels[t];
         mvm_apply(&grid,&workspace,13,options.kernel,NULL);

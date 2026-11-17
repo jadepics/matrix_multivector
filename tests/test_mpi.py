@@ -51,7 +51,11 @@ def main():
                     "multirow4_simd_blocked",
                     "transposed_dot_simd",
                     "transposed_dot_simd_multiacc",
-                    "register_tiled"
+                    "register_tiled",
+                    "register_tiled_cache",
+                    "multirow4_simd_blocked_acc",
+                    "transposed_dot_simd_multirow2",
+                    "transposed_dot_simd_multirow4"
             ):
                 for k in (1, 3, 6, 8, 13, 20, 32, 33):
                     for P, Q in ((1, 1), (2, 3)):
@@ -63,7 +67,9 @@ def main():
         # Un rank puo' avere meno di 2/4 righe oppure un gruppo incompleto.
         for kernel in ("multirow2", "multirow4", "multirow4_simd",
                        "multirow4_simd_blocked", "transposed_dot_simd",
-                       "transposed_dot_simd_multiacc", "register_tiled"):
+                       "transposed_dot_simd_multiacc", "register_tiled",
+                       "register_tiled_cache", "multirow4_simd_blocked_acc",
+                       "transposed_dot_simd_multirow2", "transposed_dot_simd_multirow4"):
             for M in (1, 2, 3, 5, 9):
                 run(
                 1, 2,
@@ -119,7 +125,7 @@ def main():
             rows = list(csv.DictReader(stream))
         with samples.open(newline="") as stream:
             raw = list(csv.DictReader(stream))
-        if len(rows) != 320 or len(raw) != 320*3:
+        if len(rows) != 448 or len(raw) != 448*3:
             raise RuntimeError("Numero di righe CSV errato")
         for row in rows:
             if (

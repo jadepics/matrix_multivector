@@ -1,6 +1,7 @@
 #include "benchmark.h"
 #include "common.h"
 #include "options.h"
+#include "tensor_core_data.h"
 
 #include <math.h>
 #include <omp.h>
@@ -81,8 +82,14 @@ int main(int argc, char **argv)
     Grid grid;
     grid_create(&grid,MPI_COMM_WORLD,options.M,options.N,options.P,options.Q);
     Workspace workspace;
-    workspace_create(&workspace,&grid,options.k);
-    matgen_local(&grid,options.k,options.generator,options.seed,workspace.A,workspace.X);
+    if (options.kernel == KERNEL_CUDA_TENSOR_CORE) {
+        workspace_create_tensor_core(&workspace,&grid,options.k);
+        tc_generate_local(&grid,options.k,options.generator,options.seed,
+                          workspace.A16,workspace.X16);
+    } else {
+        workspace_create(&workspace,&grid,options.k);
+        matgen_local(&grid,options.k,options.generator,options.seed,workspace.A,workspace.X);
+    }
     workspace_prepare_transposed(&grid,&workspace,options.k,options.kernel);
     workspace_prepare_cuda(&grid,&workspace,options.k,options.kernel,
                            options.cuda_device,options.cuda_threads,
@@ -92,9 +99,14 @@ int main(int argc, char **argv)
     MV_MPI(grid.grid,MPI_Reduce(&preprocessing,&preprocess_max,1,MPI_DOUBLE,MPI_MAX,grid.root,grid.grid));
     MV_MPI(grid.grid,MPI_Reduce(&workspace.memory_bytes,&memory_total,1,MPI_DOUBLE,MPI_SUM,grid.root,grid.grid));
     MV_MPI(grid.grid,MPI_Reduce(&workspace.memory_bytes,&memory_max,1,MPI_DOUBLE,MPI_MAX,grid.root,grid.grid));
+    double tc_prepare_local[2]={workspace.tc_prepare_h2d_a_s,workspace.tc_prepare_pad_a_s};
+    double tc_prepare_max[2]={0.0,0.0};
+    MV_MPI(grid.grid,MPI_Reduce(tc_prepare_local,tc_prepare_max,2,MPI_DOUBLE,
+                                MPI_MAX,grid.root,grid.grid));
     if (options.print_grid) grid_print(&grid);
 
-    Validation validation={.performed=0,.passed=0,.relative_error=NAN,.max_abs_error=NAN};
+    Validation validation={.performed=0,.passed=0,.relative_error=NAN,
+                            .max_abs_error=NAN,.max_normalized_error=NAN};
     if (options.check) {
         mvm_apply(&grid,&workspace,options.k,options.kernel,NULL);
         validation=validate_result(&grid,&workspace,&options);
@@ -120,10 +132,23 @@ int main(int argc, char **argv)
         printf("Ripetizioni=%d warmup=%d checksum=%.17g; validazione=%s\n",
             options.reps,options.warmup,checksum,validation.performed ? "PASS" : "non richiesta");
         if (options.kernel == KERNEL_CUDA_BASELINE || options.kernel == KERNEL_CUDA_BLOCK_PER_ROW ||
-            options.kernel == KERNEL_CUDA_SHARED_TILED)
-            printf("CUDA device=%d, thread/blocco=%d, GPU H2D X=%.9g s, kernel FP64=%.9g s, D2H Y=%.9g s (medie dei massimi MPI)\n",
+            options.kernel == KERNEL_CUDA_SHARED_TILED ||
+            options.kernel == KERNEL_CUDA_TENSOR_CORE)
+            printf("CUDA device=%d, thread/blocco=%d, GPU H2D X=%.9g s, kernel=%.9g s, D2H Y=%.9g s (medie dei massimi MPI)\n",
                 options.cuda_device,options.cuda_threads,
                 statistics.cuda_h2d_mean,statistics.cuda_kernel_mean,statistics.cuda_d2h_mean);
+        if (options.kernel == KERNEL_CUDA_TENSOR_CORE)
+            printf("Tensor Core FP16xFP16 -> FP32 WMMA %dx%dx16; H2D A prep=%.9g s, "
+                   "padding A prep=%.9g s, padding X medio=%.9g s; "
+                   "max error norm=%.6g\n",
+                   options.cuda_tile_m,options.cuda_tile_k,
+                   workspace.tc_prepare_h2d_a_s,workspace.tc_prepare_pad_a_s,
+                   statistics.cuda_pad_x_mean,validation.max_normalized_error);
+        if (options.kernel == KERNEL_CUDA_TENSOR_CORE && statistics.cuda_kernel_mean>0.0)
+            printf("Tensor Core GFLOPS utili: MMA=%.6f, "
+                   "GPU pack+MMA=%.6f (medie dei massimi MPI)\n",
+                   operations/statistics.cuda_kernel_mean/1e9,
+                   operations/(statistics.cuda_pad_x_mean+statistics.cuda_kernel_mean)/1e9);
         if (options.kernel == KERNEL_CUDA_SHARED_TILED)
             printf("CUDA Shared tiled: BM=%d BN=%d BK=%d, shared memory/blocco=%zu byte\n",
                 options.cuda_tile_m,options.cuda_tile_n,options.cuda_tile_k,
@@ -133,7 +158,8 @@ int main(int argc, char **argv)
             printf("Media dei massimi per fase: Bcast=%.6g s, calcolo=%.6g s, Reduce=%.6g s\n",
                 statistics.bcast_mean,statistics.compute_mean,statistics.reduce_mean);
         benchmark_write_summary(summary,&options,&statistics,validation,preprocess_max,
-                                 checksum,memory_total,memory_max);
+                                 checksum,memory_total,memory_max,
+                                 tc_prepare_max[0],tc_prepare_max[1]);
         benchmark_write_samples(raw,&options,samples);
         if (summary && (ferror(summary) || fclose(summary))) mv_fail(grid.grid,"Scrittura CSV fallita.");
         if (raw && (ferror(raw) || fclose(raw))) mv_fail(grid.grid,"Scrittura campioni fallita.");

@@ -116,13 +116,17 @@ def main():
                     "multirow4_simd_blocked",
                     "transposed_dot_simd",
                     "transposed_dot_simd_multiacc",
-                    "register_tiled"
+                    "register_tiled",
+                    "register_tiled_cache",
+                    "multirow4_simd_blocked_acc",
+                    "transposed_dot_simd_multirow2",
+                    "transposed_dot_simd_multirow4"
             )
             for k in kernels
     ):
         parser.error(
             "Kernel ammessi, senza duplicati: "
-            "baseline,simd,specialized,multirow2,multirow4,multirow4_simd,multirow4_simd_blocked,transposed_dot_simd,transposed_dot_simd_multiacc,register_tiled"
+            "baseline,simd,specialized,multirow2,multirow4,multirow4_simd,multirow4_simd_blocked,transposed_dot_simd,transposed_dot_simd_multiacc,register_tiled,register_tiled_cache,multirow4_simd_blocked_acc,transposed_dot_simd_multirow2,transposed_dot_simd_multirow4"
         )
     if args.reps < 1 or args.warmup < 0 or args.trials < 1 or args.timeout < 1:
         parser.error("reps, trials e timeout devono essere positivi; warmup >= 0")
@@ -156,7 +160,9 @@ def main():
         M, N = a*s, b*s
         if P > M or Q > N:
             parser.error(f"Griglia {P}x{Q} non valida per M={M}, N={N}")
-        transpose_extra = P*N*k if kernel in ("transposed_dot_simd", "transposed_dot_simd_multiacc") else 0
+        transpose_extra = P*N*k if kernel in (
+            "transposed_dot_simd", "transposed_dot_simd_multiacc",
+            "transposed_dot_simd_multirow2", "transposed_dot_simd_multirow4") else 0
         memory = 8*(M*N + P*N*k + (Q+1)*M*k + transpose_extra) + args.reps*32
         largest_memory = max(memory, largest_memory)
         if memory > args.max_memory_gib*2**30:

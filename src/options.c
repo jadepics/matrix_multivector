@@ -33,12 +33,13 @@ int options_parse(int argc, char **argv, Options *o, char *error, size_t capacit
 {
     *o = (Options){.M=256, .N=256, .k=3, .P=1, .Q=1, .threads=1,
         .reps=30, .warmup=3, .atol=1e-12, .rtol=1e-10,
-        .check_max_flops=1e8, .seed=1,
+        .check_max_flops=1e8, .tc_max_norm_error=5e-3, .seed=1,
         .cuda_threads=256, .cuda_device=0,
         // Configurazione globale selezionata dal tuning Quadro RTX 5000.
         .cuda_tile_m=16, .cuda_tile_n=32, .cuda_tile_k=4,
         .kernel=KERNEL_SPECIALIZED, .generator=GENERATOR_RANDOM};
-    int cuda_threads_explicit = 0;
+    int cuda_threads_explicit = 0, atol_explicit=0, rtol_explicit=0;
+    int cuda_tile_m_explicit=0, cuda_tile_k_explicit=0;
     for (int i = 1; i < argc; ++i) {
         const char *key = argv[i];
         if (!strcmp(key,"--help") || !strcmp(key,"-h")) return 1;
@@ -77,16 +78,17 @@ int options_parse(int argc, char **argv, Options *o, char *error, size_t capacit
                 cuda_threads_explicit = 1;
             }
             else if (!strcmp(key,"--cuda-device")) o->cuda_device=(int)number;
-            else if (!strcmp(key,"--cuda-tile-m")) o->cuda_tile_m=(int)number;
+            else if (!strcmp(key,"--cuda-tile-m")) {o->cuda_tile_m=(int)number;cuda_tile_m_explicit=1;}
             else if (!strcmp(key,"--cuda-tile-n")) o->cuda_tile_n=(int)number;
-            else if (!strcmp(key,"--cuda-tile-k")) o->cuda_tile_k=(int)number;
+            else if (!strcmp(key,"--cuda-tile-k")) {o->cuda_tile_k=(int)number;cuda_tile_k_explicit=1;}
             else o->warmup=(int)number;
         } else if (!strcmp(key,"--atol") || !strcmp(key,"--rtol") ||
-                   !strcmp(key,"--check-max-flops")) {
+                   !strcmp(key,"--check-max-flops") || !strcmp(key,"--tc-max-norm-error")) {
             double real;
             if (!real_number(value,&real)) goto invalid;
-            if (!strcmp(key,"--atol")) o->atol=real;
-            else if (!strcmp(key,"--rtol")) o->rtol=real;
+            if (!strcmp(key,"--atol")) { o->atol=real; atol_explicit=1; }
+            else if (!strcmp(key,"--rtol")) { o->rtol=real; rtol_explicit=1; }
+            else if (!strcmp(key,"--tc-max-norm-error")) o->tc_max_norm_error=real;
             else {
                 if (real == 0.0) goto invalid;
                 o->check_max_flops=real;
@@ -102,9 +104,14 @@ int options_parse(int argc, char **argv, Options *o, char *error, size_t capacit
                        else if (!strcmp(value,"transposed_dot_simd")) o->kernel=KERNEL_TRANSPOSED_DOT_SIMD;
                        else if (!strcmp(value,"transposed_dot_simd_multiacc")) o->kernel=KERNEL_TRANSPOSED_DOT_SIMD_MULTIACC;
                        else if (!strcmp(value,"register_tiled")) o->kernel=KERNEL_REGISTER_TILED;
+                       else if (!strcmp(value,"register_tiled_cache")) o->kernel=KERNEL_REGISTER_TILED_CACHE;
+                       else if (!strcmp(value,"multirow4_simd_blocked_acc")) o->kernel=KERNEL_MULTIROW4_SIMD_BLOCKED_ACC;
+                       else if (!strcmp(value,"transposed_dot_simd_multirow2")) o->kernel=KERNEL_TRANSPOSED_DOT_SIMD_MULTIROW2;
+                       else if (!strcmp(value,"transposed_dot_simd_multirow4")) o->kernel=KERNEL_TRANSPOSED_DOT_SIMD_MULTIROW4;
                        else if (!strcmp(value,"cuda_baseline")) o->kernel=KERNEL_CUDA_BASELINE;
                        else if (!strcmp(value,"cuda_block_per_row")) o->kernel=KERNEL_CUDA_BLOCK_PER_ROW;
                        else if (!strcmp(value,"cuda_shared_tiled")) o->kernel=KERNEL_CUDA_SHARED_TILED;
+                       else if (!strcmp(value,"cuda_tensor_core")) o->kernel=KERNEL_CUDA_TENSOR_CORE;
                        else goto invalid;
         } else if (!strcmp(key,"--generator")) {
             if (!strcmp(value,"formula")) o->generator=GENERATOR_FORMULA;
@@ -127,6 +134,25 @@ int options_parse(int argc, char **argv, Options *o, char *error, size_t capacit
 invalid:
         snprintf(error, capacity, "Valore non valido per %s: %s.", key, value);
         return -1;
+    }
+    if (o->kernel == KERNEL_CUDA_TENSOR_CORE) {
+        /* I default di tiled FP64 non si applicano a WMMA: 32x8. */
+        if (!cuda_tile_m_explicit) o->cuda_tile_m=32;
+        if (!cuda_tile_k_explicit) o->cuda_tile_k=8;
+        if (!atol_explicit) o->atol=1e-6;
+        if (!rtol_explicit) o->rtol=1e-3;
+        if (cuda_threads_explicit && o->cuda_threads != 32) {
+            snprintf(error,capacity,"Tensor Core WMMA usa esattamente 32 thread/blocco.");
+            return -1;
+        }
+        o->cuda_threads=32;
+        const int tm=o->cuda_tile_m, tk=o->cuda_tile_k;
+        if (!((tm==32 && tk==8) || (tm==16 && tk==16) ||
+              (tm==8 && tk==32))) {
+            snprintf(error,capacity,"Tensor Core: --cuda-tile-m/--cuda-tile-k "
+                                    "ammessi (32,8), (16,16), (8,32).");
+            return -1;
+        }
     }
     // Configurazione scelta dal tuning sulla Quadro RTX 5000:
     // 16 warp per blocco = 512 thread.
@@ -151,14 +177,16 @@ invalid:
         o->cuda_threads = tm*tk;
     }
     if (o->kernel == KERNEL_CUDA_BASELINE || o->kernel == KERNEL_CUDA_BLOCK_PER_ROW ||
-        o->kernel == KERNEL_CUDA_SHARED_TILED) {
+        o->kernel == KERNEL_CUDA_SHARED_TILED || o->kernel == KERNEL_CUDA_TENSOR_CORE) {
 #ifndef MV_ENABLE_CUDA
         snprintf(error,capacity,"I kernel CUDA richiedono compilazione con -DMV_ENABLE_CUDA=ON.");
         return -1;
 #endif
-        if (o->cuda_threads != 64 && o->cuda_threads != 128 &&
-            o->cuda_threads != 256 && o->cuda_threads != 512) {
-            snprintf(error,capacity,"--cuda-threads accetta 64, 128, 256 oppure 512.");
+        if ((o->kernel == KERNEL_CUDA_TENSOR_CORE && o->cuda_threads != 32) ||
+            (o->kernel != KERNEL_CUDA_TENSOR_CORE && o->cuda_threads != 64 &&
+             o->cuda_threads != 128 && o->cuda_threads != 256 &&
+             o->cuda_threads != 512)) {
+            snprintf(error,capacity,"--cuda-threads: TC=32; altri CUDA=64,128,256,512.");
             return -1;
         }
     }
@@ -179,17 +207,19 @@ void options_help(const char *program)
         "  --M RIGHE --N COLONNE --k VETTORI  (default 256,256,3)\n"
         "  --P RIGHE_GRID --Q COLONNE_GRID    (default 1,1)\n"
         "  --threads T                       thread per processo, default 1\n"
-        "  --cuda-threads T                  64/128/256/512; default baseline=256, block_per_row=512\n"
+        "  --cuda-threads T                  TC=32; baseline=256; block_per_row=512\n"
         "  --cuda-tile-m BM                  righe tile Shared tiled, default 16\n"
         "  --cuda-tile-n BN                  profondita' tile Shared tiled, default 32\n"
         "  --cuda-tile-k BK                  colonne tile Shared tiled, default 4\n"        "  --cuda-device D                   indice GPU CUDA, default 0\n"
-        "  shared tiled: thread/blocco = BM*BK (default 128), geometrie nel documento CUDA_SHARED_TILED\n"
-        "  --kernel baseline|simd|specialized|multirow2|multirow4|multirow4_simd|multirow4_simd_blocked|transposed_dot_simd|transposed_dot_simd_multiacc|register_tiled|cuda_baseline|cuda_block_per_row|cuda_shared_tiled (default specialized)\n"
+        "  shared tiled: thread/blocco = BM*BK (default 64), geometrie nel documento CUDA_SHARED_TILED\n"
+        "  tensor core: --cuda-tile-m / --cuda-tile-k = 32x8 (default),16x16,8x32; 32 thread\n"
+        "  --kernel baseline|simd|specialized|multirow2|multirow4|multirow4_simd|multirow4_simd_blocked|transposed_dot_simd|transposed_dot_simd_multiacc|register_tiled|register_tiled_cache|multirow4_simd_blocked_acc|transposed_dot_simd_multirow2|transposed_dot_simd_multirow4|cuda_baseline|cuda_block_per_row|cuda_shared_tiled|cuda_tensor_core (default specialized)\n"
         "  --generator formula|random|example (default random)\n"
         "  --seed S                          seed ripetibile, default 1\n"
         "  --reps R --warmup W                default 30,3\n"
         "  --check                           confronto seriale fuori dal timing\n"
-        "  --atol A --rtol R                  default 1e-12,1e-10\n"
+        "  --atol A --rtol R                  FP64 default 1e-12,1e-10; TC=1e-6,1e-3\n"
+        "  --tc-max-norm-error E             TC errore massimo normalizzato, default 0.005\n"
         "  --check-max-flops F                limite seriale, default 1e8\n"
         "  --breakdown                       misura separata delle tre fasi\n"
         "  --csv FILE --samples FILE          risultati e campioni in append\n"
