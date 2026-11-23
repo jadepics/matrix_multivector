@@ -11,14 +11,16 @@
 
    In particolare, per k piccolo piu' lane collaborano lungo N;
    per k grande le lane leggono colonne contigue di X (row-major).
-   Ogni thread conserva soltanto un accumulatore FP64 per tile di colonne. */
-__global__ static void block_per_row_fp64(size_t m, size_t n, int k,
+   Ogni thread conserva soltanto un accumulatore del tipo T (float/double). */
+template<typename T>
+__global__ static void block_per_row_kernel(size_t m, size_t n, int k,
                                          int column_width_shift,
-                                         const double *__restrict__ A,
-                                         const double *__restrict__ X,
-                                         double *__restrict__ Y)
+                                         const T *__restrict__ A,
+                                         const T *__restrict__ X,
+                                         T *__restrict__ Y)
 {
-    extern __shared__ double partials[]; // [warps_per_block][32], FP64
+    extern __shared__ __align__(16) unsigned char shared_raw[];
+    T *partials=reinterpret_cast<T *>(shared_raw); // [warps_per_block][32]
 
     const int lane = (int)threadIdx.x & 31;
     const int warp = (int)threadIdx.x >> 5;
@@ -32,10 +34,10 @@ __global__ static void block_per_row_fp64(size_t m, size_t n, int k,
 
     // Grid-stride sulle righe solo quando M supera la dimensione ammessa della grid.
     for (size_t row = (size_t)blockIdx.x; row < m; row += (size_t)gridDim.x) {
-        const double *a_row = A + row * n;
+        const T *a_row = A + row * n;
         for (size_t c0 = 0; c0 < (size_t)k; c0 += (size_t)columns_per_warp) {
             const size_t col = c0 + (size_t)column_lane;
-            double sum = 0.0;
+            T sum = T(0);
 
             // Le lane fuori dalla coda k partecipano comunque agli shuffle.
             if (col < (size_t)k) {
@@ -56,7 +58,7 @@ __global__ static void block_per_row_fp64(size_t m, size_t n, int k,
 
             // Ogni colonna e' scritta una sola volta: nessun atomicAdd.
             if (warp == 0 && j_lane == 0 && col < (size_t)k) {
-                double total = 0.0;
+                T total = T(0);
                 for (int w = 0; w < warps; ++w)
                     total += partials[w * 32 + column_lane];
                 Y[row * (size_t)k + col] = total;
@@ -69,16 +71,32 @@ __global__ static void block_per_row_fp64(size_t m, size_t n, int k,
 
 /* Launch non contiene specializzazioni per k. Il numero di lane-colonne
    e' calcolato automaticamente in modo uniforme per tutti i thread. */
-cudaError_t cuda_block_per_row_launch(size_t m, size_t n, int k,
-                                     const double *dA, const double *dX, double *dY,
+template<typename T>
+static cudaError_t block_per_row_launch_typed(size_t m, size_t n, int k,
+                                     const T *dA, const T *dX, T *dY,
                                      int threads, cudaStream_t stream)
 {
     int shift = 0;
     while (shift < 5 && (1 << shift) < k) ++shift;
     const int warps = threads / 32;
     const size_t blocks = m > (size_t)INT_MAX ? (size_t)INT_MAX : m;
-    const size_t smem = (size_t)warps * 32 * sizeof(double);
-    block_per_row_fp64<<<(unsigned)blocks, threads, smem, stream>>>(
+    const size_t smem = (size_t)warps * 32 * sizeof(T);
+    block_per_row_kernel<T><<<(unsigned)blocks, threads, smem, stream>>>(
         m, n, k, shift, dA, dX, dY);
     return cudaGetLastError();
+}
+
+
+cudaError_t cuda_block_per_row_launch(size_t m, size_t n, int k,
+                                     const double *dA, const double *dX, double *dY,
+                                     int threads, cudaStream_t stream)
+{
+    return block_per_row_launch_typed<double>(m,n,k,dA,dX,dY,threads,stream);
+}
+
+cudaError_t cuda_block_per_row_launch_fp32(size_t m, size_t n, int k,
+                                          const float *dA, const float *dX, float *dY,
+                                          int threads, cudaStream_t stream)
+{
+    return block_per_row_launch_typed<float>(m,n,k,dA,dX,dY,threads,stream);
 }

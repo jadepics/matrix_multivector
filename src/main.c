@@ -86,9 +86,22 @@ int main(int argc, char **argv)
         workspace_create_tensor_core(&workspace,&grid,options.k);
         tc_generate_local(&grid,options.k,options.generator,options.seed,
                           workspace.A16,workspace.X16);
+    } else if ((options.kernel == KERNEL_CUDA_BASELINE ||
+                options.kernel == KERNEL_CUDA_BLOCK_PER_ROW ||
+                options.kernel == KERNEL_CUDA_SHARED_TILED) &&
+               options.cuda_precision == MV_CUDA_FP32) {
+        workspace_create_cuda_fp32(&workspace,&grid,options.k);
+        matgen_local_fp32(&grid,options.k,options.generator,options.seed,
+                          options.cuda_inputs==MV_INPUT_FP16_EXACT,
+                          workspace.A32,workspace.X32);
     } else {
         workspace_create(&workspace,&grid,options.k);
-        matgen_local(&grid,options.k,options.generator,options.seed,workspace.A,workspace.X);
+        if (options.cuda_inputs == MV_INPUT_FP16_EXACT)
+            matgen_local_half_exact(&grid,options.k,options.generator,options.seed,
+                                   workspace.A,workspace.X);
+        else
+            matgen_local(&grid,options.k,options.generator,options.seed,
+                         workspace.A,workspace.X);
     }
     workspace_prepare_transposed(&grid,&workspace,options.k,options.kernel);
     workspace_prepare_cuda(&grid,&workspace,options.k,options.kernel,
@@ -131,6 +144,11 @@ int main(int argc, char **argv)
             statistics.mean,operations/statistics.mean/1e9,statistics.median,statistics.stddev);
         printf("Ripetizioni=%d warmup=%d checksum=%.17g; validazione=%s\n",
             options.reps,options.warmup,checksum,validation.performed ? "PASS" : "non richiesta");
+        if (options.kernel==KERNEL_CUDA_BASELINE || options.kernel==KERNEL_CUDA_BLOCK_PER_ROW ||
+            options.kernel==KERNEL_CUDA_SHARED_TILED)
+            printf("CUDA precisione=%s, input=%s\n",
+                   options.cuda_precision==MV_CUDA_FP32?"FP32":"FP64",
+                   options.cuda_inputs==MV_INPUT_FP16_EXACT?"fp16-exact":"legacy");
         if (options.kernel == KERNEL_CUDA_BASELINE || options.kernel == KERNEL_CUDA_BLOCK_PER_ROW ||
             options.kernel == KERNEL_CUDA_SHARED_TILED ||
             options.kernel == KERNEL_CUDA_TENSOR_CORE)
@@ -153,7 +171,8 @@ int main(int argc, char **argv)
             printf("CUDA Shared tiled: BM=%d BN=%d BK=%d, shared memory/blocco=%zu byte\n",
                 options.cuda_tile_m,options.cuda_tile_n,options.cuda_tile_k,
                 ((size_t)options.cuda_tile_m * (size_t)(options.cuda_tile_n+1) +
-                 (size_t)options.cuda_tile_n * (size_t)options.cuda_tile_k)*sizeof(double));
+                 (size_t)options.cuda_tile_n * (size_t)options.cuda_tile_k)*
+                 (options.cuda_precision==MV_CUDA_FP32?sizeof(float):sizeof(double)));
         if (options.breakdown)
             printf("Media dei massimi per fase: Bcast=%.6g s, calcolo=%.6g s, Reduce=%.6g s\n",
                 statistics.bcast_mean,statistics.compute_mean,statistics.reduce_mean);

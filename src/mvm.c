@@ -64,6 +64,31 @@ void workspace_create_tensor_core(Workspace *w, const Grid *g, int k)
     }
 }
 
+/* Percorso float completo: nessuna matrice host double e nessuna conversione
+   all'interno della regione cronometrata. Anche Bcast/Reduce usano MPI_FLOAT. */
+void workspace_create_cuda_fp32(Workspace *w, const Grid *g, int k)
+{
+    *w = (Workspace){0};
+    const size_t ac=mv_product(g->m_local,g->n_local,g->grid);
+    const size_t xc=mv_product(g->n_local,(size_t)k,g->grid);
+    const size_t yc=mv_product(g->m_local,(size_t)k,g->grid);
+    w->x_count=mv_mpi_count(xc,g->grid);
+    w->y_count=mv_mpi_count(yc,g->grid);
+    w->cuda_fp32=1;
+    w->A32=mv_alloc(ac,sizeof(float),g->grid);
+    w->X32=mv_alloc(xc,sizeof(float),g->grid);
+    w->partial32=mv_alloc(yc,sizeof(float),g->grid);
+    w->Y32=g->pj==0 ? (g->Q==1 ? w->partial32 :
+                       mv_alloc(yc,sizeof(float),g->grid)) : NULL;
+    w->memory_bytes=(double)sizeof(float)*((double)ac+(double)xc+
+                    (double)yc*(g->pj==0 && g->Q>1?2.0:1.0));
+    #pragma omp parallel for schedule(static)
+    for (size_t z=0;z<yc;++z) {
+        w->partial32[z]=0.0f;
+        if (w->Y32 && w->Y32!=w->partial32) w->Y32[z]=0.0f;
+    }
+}
+
 /* Allocazione e trasposizione fuori dai tempi delle invocazioni ripetute.
    Ogni processo conserva un buffer XT per ricevere il Bcast trasposto. */
 void workspace_prepare_transposed(const Grid *g, Workspace *w, int k, Kernel kernel)
@@ -95,15 +120,23 @@ void workspace_prepare_cuda(const Grid *g, Workspace *w, int k, Kernel kernel,
                          &w->tc_prepare_h2d_a_s,&w->tc_prepare_pad_a_s,
                          error,sizeof(error));
     else if (kernel == KERNEL_CUDA_SHARED_TILED)
-        w->cuda = cuda_shared_tiled_create(g->m_local, g->n_local, k, w->A,
-                                          cuda_device, tile_m, tile_n, tile_k,
-                                          error, sizeof(error));
+        w->cuda = w->cuda_fp32 ?
+            cuda_shared_tiled_create_fp32(g->m_local,g->n_local,k,w->A32,
+                                         cuda_device,tile_m,tile_n,tile_k,error,sizeof(error)) :
+            cuda_shared_tiled_create(g->m_local,g->n_local,k,w->A,
+                                     cuda_device,tile_m,tile_n,tile_k,error,sizeof(error));
     else if (kernel == KERNEL_CUDA_BLOCK_PER_ROW)
-        w->cuda = cuda_block_per_row_create(g->m_local, g->n_local, k, w->A,
-                                            cuda_device, cuda_threads, error, sizeof(error));
+        w->cuda = w->cuda_fp32 ?
+            cuda_block_per_row_create_fp32(g->m_local,g->n_local,k,w->A32,
+                                           cuda_device,cuda_threads,error,sizeof(error)) :
+            cuda_block_per_row_create(g->m_local,g->n_local,k,w->A,
+                                      cuda_device,cuda_threads,error,sizeof(error));
     else
-        w->cuda = cuda_baseline_create(g->m_local, g->n_local, k, w->A,
-                                       cuda_device, cuda_threads, error, sizeof(error));
+        w->cuda = w->cuda_fp32 ?
+            cuda_baseline_create_fp32(g->m_local,g->n_local,k,w->A32,
+                                      cuda_device,cuda_threads,error,sizeof(error)) :
+            cuda_baseline_create(g->m_local,g->n_local,k,w->A,
+                                 cuda_device,cuda_threads,error,sizeof(error));
     if (kernel == KERNEL_CUDA_TENSOR_CORE ? !w->tensor_core : !w->cuda)
         mv_fail(g->grid,"Impossibile inizializzare CUDA: %s",error);
 #else
@@ -132,6 +165,39 @@ void mvm_apply(const Grid *g, Workspace *w, int k, Kernel kernel, double *phases
         double after_compute=phases!=NULL ? MPI_Wtime():0.0;
         /* Con Q=1 partial32 e Y32 coincidono: nessuna riduzione necessaria. */
         if (g->Q > 1)
+            MV_MPI(g->row,MPI_Reduce(w->partial32,w->Y32,w->y_count,MPI_FLOAT,
+                                      MPI_SUM,g->row_root,g->row));
+        if (phases) {
+            phases[0]=after_bcast-begin;
+            phases[1]=after_compute-after_bcast;
+            phases[2]=MPI_Wtime()-after_compute;
+        }
+        return;
+    }
+    if (w->cuda_fp32) {
+        if (kernel != KERNEL_CUDA_BASELINE && kernel != KERNEL_CUDA_BLOCK_PER_ROW &&
+            kernel != KERNEL_CUDA_SHARED_TILED)
+            mv_fail(g->grid,"Workspace CUDA FP32 utilizzato con un kernel non CUDA.");
+        MV_MPI(g->col,MPI_Bcast(w->X32,w->x_count,MPI_FLOAT,g->col_root,g->col));
+        double after_bcast=phases!=NULL?MPI_Wtime():0.0;
+#ifdef MV_ENABLE_CUDA
+        char error[512]={0};
+        int success=0;
+        if (kernel == KERNEL_CUDA_SHARED_TILED)
+            success=cuda_shared_tiled_run_fp32(w->cuda,w->X32,w->partial32,
+                        &w->cuda_h2d_s,&w->cuda_kernel_s,&w->cuda_d2h_s,error,sizeof(error));
+        else if (kernel == KERNEL_CUDA_BLOCK_PER_ROW)
+            success=cuda_block_per_row_run_fp32(w->cuda,w->X32,w->partial32,
+                        &w->cuda_h2d_s,&w->cuda_kernel_s,&w->cuda_d2h_s,error,sizeof(error));
+        else
+            success=cuda_baseline_run_fp32(w->cuda,w->X32,w->partial32,
+                        &w->cuda_h2d_s,&w->cuda_kernel_s,&w->cuda_d2h_s,error,sizeof(error));
+        if (!success) mv_fail(g->grid,"Esecuzione CUDA FP32 fallita: %s",error);
+#else
+        mv_fail(g->grid,"CUDA FP32 non compilato: MV_ENABLE_CUDA=ON richiesto.");
+#endif
+        double after_compute=phases!=NULL?MPI_Wtime():0.0;
+        if (g->Q>1)
             MV_MPI(g->row,MPI_Reduce(w->partial32,w->Y32,w->y_count,MPI_FLOAT,
                                       MPI_SUM,g->row_root,g->row));
         if (phases) {
@@ -201,5 +267,5 @@ void workspace_destroy(Workspace *w)
     if (w->Y != w->partial) free(w->Y);
     if (w->Y32 != w->partial32) free(w->Y32);
     free(w->A); free(w->X); free(w->XT); free(w->partial);
-    free(w->A16); free(w->X16); free(w->partial32);
+    free(w->A16); free(w->X16); free(w->A32); free(w->X32); free(w->partial32);
 }

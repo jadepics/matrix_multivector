@@ -26,6 +26,7 @@ from pathlib import Path
 
 
 KERNELS = ('baseline', 'specialized', 'register_tiled', 'register_tiled_cache',
+           'register_tiled_cache_hierarchy',
            'multirow4_simd_blocked', 'multirow4_simd_blocked_acc',
            'transposed_dot_simd_multiacc', 'transposed_dot_simd_multirow2',
            'transposed_dot_simd_multirow4')
@@ -38,6 +39,9 @@ PERF_GROUPS = {
 # Fisici: 10 socket-local + un processo sui due socket.
 PHYSICAL = ('1x1:1', '1x1:10', '1x1:20', '1x2:10', '2x1:10',
             '1x4:5', '2x2:5', '4x1:5', '2x10:1', '10x2:1')
+# Configurazione aggiuntiva disponibile SOLO con --configs.
+# Non altera il piano/numero di casi delle campagne storiche.
+EXTRA_PHYSICAL = ('5x1:4',)
 # SMT: 40 thread logici, inclusi quelli in cui più rank condividono un core fisico.
 SMT = ('1x1:40', '1x2:20', '2x1:20', '1x4:10', '2x2:10', '4x1:10',
        '1x8:5', '2x4:5', '4x2:5', '8x1:5', '2x10:2', '10x2:2',
@@ -335,6 +339,8 @@ def main():
     modes = ('physical','smt') if args.modes=='both' else (args.modes,)
     configs = [parse_config(mode, spec) for mode in modes
                for spec in (PHYSICAL if mode=='physical' else SMT)]
+    if args.configs is not None:
+        configs += [parse_config('physical', spec) for spec in EXTRA_PHYSICAL]
     try:
         configs = filter_configs(configs, args.configs)
     except ValueError as exc:

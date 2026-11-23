@@ -5,28 +5,29 @@
 /* Un blocco calcola BM x BK elementi contigui del risultato Y.
    Le lane consecutive corrispondono alle colonne contigue di Y, in row-major.
    BM*BK thread caricano cooperativamente A[BM,BN] e X[BN,BK] in shared.
-   L'accumulo FP64 rimane in un registro per thread; scrittura Y unica.
+   L'accumulo usa T (float/double) in un registro per thread; scrittura Y unica.
 
    IMPORTANTE: anche i thread fuori dai limiti restano attivi alle barriere.
    Questo e' necessario su Turing (independent thread scheduling). */
-template<int BM, int BN, int BK>
-__global__ static void shared_tiled_fp64(size_t m, size_t n, int k,
-                                        const double *__restrict__ A,
-                                        const double *__restrict__ X,
-                                        double *__restrict__ Y)
+template<typename T, int BM, int BN, int BK>
+__global__ static void shared_tiled_kernel(size_t m, size_t n, int k,
+                                        const T *__restrict__ A,
+                                        const T *__restrict__ X,
+                                        T *__restrict__ Y)
 {
-    extern __shared__ double tile[];
-    // Padding di un double per riga: con BN=32/64 si evita che righe
+    extern __shared__ __align__(16) unsigned char tile_raw[];
+    T *tile = reinterpret_cast<T *>(tile_raw);
+    // Padding di un elemento T per riga: con BN=32/64 si evita che righe
     // diverse di A insistano sugli stessi banchi shared quando il warp
     // elabora piu' righe e legge lo stesso indice di profondita'.
-    double *tile_a = tile;                  // [BM][BN+1]
-    double *tile_x = tile + BM * (BN + 1); // [BN][BK]
+    T *tile_a = tile;                  // [BM][BN+1]
+    T *tile_x = tile + BM * (BN + 1); // [BN][BK]
 
     const int local_m = (int)threadIdx.y;
     const int local_k = (int)threadIdx.x;
     const int tid = local_m * BK + local_k;
     const int threads = BM * BK;
-    double accumulator = 0.0;
+    T accumulator = T(0);
 
     // Nessuna specializzazione per k: le CTA su x coprono tutte le colonne.
     // Una CTA aggiuntiva viene usata solo quando la griglia x non basta.
@@ -40,7 +41,7 @@ __global__ static void shared_tiled_fp64(size_t m, size_t n, int k,
             const size_t out_row = row_base + (size_t)local_m;
             const size_t out_col = col_base + (size_t)local_k;
             const bool out_valid = out_row < m && out_col < (size_t)k;
-            accumulator = 0.0;
+            accumulator = T(0);
 
             for (size_t n0 = 0; n0 < n; n0 += BN) {
                 const int depth_count = (int)((n - n0 < BN) ? (n - n0) : BN);
@@ -90,8 +91,9 @@ bool cuda_shared_tiled_shape_supported(int tile_m, int tile_n, int tile_k)
            (tile_m == 16 && tile_n == 32 && tile_k == 16);
 }
 
-cudaError_t cuda_shared_tiled_launch(size_t m, size_t n, int k,
-                                     const double *dA, const double *dX, double *dY,
+template<typename T>
+static cudaError_t shared_tiled_launch_typed(size_t m, size_t n, int k,
+                                     const T *dA, const T *dX, T *dY,
                                      int tile_m, int tile_n, int tile_k,
                                      cudaStream_t stream)
 {
@@ -107,17 +109,32 @@ cudaError_t cuda_shared_tiled_launch(size_t m, size_t n, int k,
                       (unsigned)(need_y > max_y ? max_y : need_y));
     const dim3 threads((unsigned)tile_k, (unsigned)tile_m);
     const size_t smem = ((size_t)tile_m * (size_t)(tile_n + 1) +
-                         (size_t)tile_n * (size_t)tile_k) * sizeof(double);
+                         (size_t)tile_n * (size_t)tile_k) * sizeof(T);
 
     if (tile_m == 16 && tile_n == 32 && tile_k == 4)
-        shared_tiled_fp64<16,32,4><<<blocks,threads,smem,stream>>>(m,n,k,dA,dX,dY);
+        shared_tiled_kernel<T,16,32,4><<<blocks,threads,smem,stream>>>(m,n,k,dA,dX,dY);
     else if (tile_m == 16 && tile_n == 32 && tile_k == 8)
-        shared_tiled_fp64<16,32,8><<<blocks,threads,smem,stream>>>(m,n,k,dA,dX,dY);
+        shared_tiled_kernel<T,16,32,8><<<blocks,threads,smem,stream>>>(m,n,k,dA,dX,dY);
     else if (tile_m == 16 && tile_n == 64 && tile_k == 8)
-        shared_tiled_fp64<16,64,8><<<blocks,threads,smem,stream>>>(m,n,k,dA,dX,dY);
+        shared_tiled_kernel<T,16,64,8><<<blocks,threads,smem,stream>>>(m,n,k,dA,dX,dY);
     else if (tile_m == 32 && tile_n == 64 && tile_k == 8)
-        shared_tiled_fp64<32,64,8><<<blocks,threads,smem,stream>>>(m,n,k,dA,dX,dY);
+        shared_tiled_kernel<T,32,64,8><<<blocks,threads,smem,stream>>>(m,n,k,dA,dX,dY);
     else
-        shared_tiled_fp64<16,32,16><<<blocks,threads,smem,stream>>>(m,n,k,dA,dX,dY);
+        shared_tiled_kernel<T,16,32,16><<<blocks,threads,smem,stream>>>(m,n,k,dA,dX,dY);
     return cudaGetLastError();
+}
+
+
+cudaError_t cuda_shared_tiled_launch(size_t m, size_t n, int k,
+                                     const double *dA, const double *dX, double *dY,
+                                     int tile_m, int tile_n, int tile_k, cudaStream_t stream)
+{
+    return shared_tiled_launch_typed<double>(m,n,k,dA,dX,dY,tile_m,tile_n,tile_k,stream);
+}
+
+cudaError_t cuda_shared_tiled_launch_fp32(size_t m, size_t n, int k,
+                                          const float *dA, const float *dX, float *dY,
+                                          int tile_m, int tile_n, int tile_k, cudaStream_t stream)
+{
+    return shared_tiled_launch_typed<float>(m,n,k,dA,dX,dY,tile_m,tile_n,tile_k,stream);
 }

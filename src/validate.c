@@ -10,6 +10,7 @@
 Validation validate_result(const Grid *g, const Workspace *w, const Options *o)
 {
     const int tc=o->kernel == KERNEL_CUDA_TENSOR_CORE;
+    const int fp32=w->cuda_fp32;
     Validation result = {.performed=1, .passed=0, .max_normalized_error=NAN};
     double *gathered = NULL;
     /* Solo i processi della colonna 0 possiedono il risultato completo per riga. */
@@ -31,7 +32,7 @@ Validation validate_result(const Grid *g, const Workspace *w, const Options *o)
             }
         }
         /* Questo Gatherv e' esclusivamente un controllo, MAI parte del benchmark. */
-        if (tc) {
+        if (tc || fp32) {
             float *gathered32=NULL;
             if (g->rank==g->root)
                 gathered32=mv_alloc(mv_product(g->M,(size_t)o->k,g->grid),
@@ -60,12 +61,16 @@ Validation validate_result(const Grid *g, const Workspace *w, const Options *o)
         double *reference=mv_alloc(y_count,sizeof(double),g->grid);
         for (size_t i=0; i<o->M; ++i)
             for (size_t j=0; j<o->N; ++j)
-                A[i*o->N+j]=tc ? tc_half_to_double(tc_generate_a(o->generator,o->seed,i,j))
-                                 : matgen_a(o->generator,o->seed,i,j);
+                A[i*o->N+j]=(tc || o->cuda_inputs==MV_INPUT_FP16_EXACT) ?
+                      tc_half_to_double(tc_generate_a(o->generator,o->seed,i,j)) :
+                      fp32 ? (double)(float)matgen_a(o->generator,o->seed,i,j) :
+                             matgen_a(o->generator,o->seed,i,j);
         for (size_t j=0; j<o->N; ++j)
             for (int c=0; c<o->k; ++c)
-                X[j*(size_t)o->k+(size_t)c]=tc ? tc_half_to_double(tc_generate_x(o->generator,o->seed,j,c))
-                                            : matgen_x(o->generator,o->seed,j,c);
+                X[j*(size_t)o->k+(size_t)c]=(tc || o->cuda_inputs==MV_INPUT_FP16_EXACT) ?
+                     tc_half_to_double(tc_generate_x(o->generator,o->seed,j,c)) :
+                     fp32 ? (double)(float)matgen_x(o->generator,o->seed,j,c) :
+                            matgen_x(o->generator,o->seed,j,c);
         serial_compute(o->M,o->N,o->k,A,X,reference);
 
         double difference_norm=0.0, reference_norm=0.0, max_error=0.0, max_normalized=0.0;

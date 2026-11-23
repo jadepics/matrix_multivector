@@ -18,6 +18,7 @@ typedef enum {
     KERNEL_TRANSPOSED_DOT_SIMD_MULTIROW2,
     KERNEL_TRANSPOSED_DOT_SIMD_MULTIROW4,
     KERNEL_REGISTER_TILED_CACHE,
+    KERNEL_REGISTER_TILED_CACHE_HIERARCHY,
     KERNEL_CUDA_BASELINE,
     KERNEL_CUDA_BLOCK_PER_ROW,
     KERNEL_CUDA_SHARED_TILED,
@@ -31,6 +32,8 @@ void kernel_register_tiled(size_t m, size_t n, int k,
 /* Varianti sperimentali: i kernel precedenti rimangono invariati. */
 void kernel_register_tiled_cache(size_t m, size_t n, int k,
                                  const double *A, const double *X, double *Y);
+void kernel_register_tiled_cache_hierarchy(size_t m, size_t n, int k,
+                                           const double *A, const double *X, double *Y);
 /* Questi due kernel richiedono XT trasposto, come transposed_dot_simd_multiacc. */
 void kernel_transposed_multirow2(size_t m, size_t n, int k,
                                  const double *A, const double *XT, double *Y);

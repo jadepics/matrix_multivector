@@ -15,6 +15,8 @@ def main():
     parser.add_argument('--affinity-log')
     parser.add_argument('--perf-events')
     parser.add_argument('--perf-output-dir')
+    parser.add_argument('--perf-mem-output-dir', help='Profilazione statistica degli accessi a memoria tramite perf mem')
+    parser.add_argument('--perf-mem-ldlat', type=int, default=30)
     parser.add_argument('binary_and_args', nargs=argparse.REMAINDER)
     opts = parser.parse_args()
     args = opts.binary_and_args
@@ -38,6 +40,17 @@ def main():
         path.write_text(json.dumps({'world_rank': rank, 'requested_cpus': cpus,
                                    'effective_cpus': observed, 'mode': placement['mode'],
                                    'config': placement['name'], 'pid': os.getpid()}) + '\n')
+    if opts.perf_mem_output_dir and opts.perf_events:
+        parser.error('Non combinare perf stat e perf mem nello stesso processo')
+    if opts.perf_mem_output_dir:
+        if opts.perf_mem_ldlat < 1:
+            parser.error('La latenza di campionamento deve essere positiva')
+        perf = shutil.which('perf')
+        if not perf:
+            raise RuntimeError('perf non presente nel PATH')
+        path = Path(opts.perf_mem_output_dir) / f'rank-{rank:03d}.data'
+        args = [perf, 'mem', 'record', '-t', 'load', '--ldlat',
+                str(opts.perf_mem_ldlat), '-o', str(path), '--', *args]
     if opts.perf_events:
         perf = shutil.which('perf')
         if not perf:

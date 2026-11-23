@@ -1,4 +1,5 @@
 #include "matgen.h"
+#include "tensor_core_data.h"
 
 /* Hash di un intero: il PRNG non possiede uno stato dipendente dal processo. */
 static uint64_t mix64(uint64_t x)
@@ -68,4 +69,39 @@ void matgen_local(const Grid *g, int k, Generator generator, uint64_t seed,
         for (int c = 0; c < k; ++c)
             X[j * (size_t)k + (size_t)c] = g->pi == 0
                 ? matgen_x(generator, seed, g->col_offset + j, c) : 0.0;
+}
+
+void matgen_local_half_exact(const Grid *g, int k, Generator generator, uint64_t seed,
+                             double *A, double *X)
+{
+    #pragma omp parallel for schedule(static)
+    for (size_t i=0; i<g->m_local; ++i)
+        for (size_t j=0; j<g->n_local; ++j)
+            A[i*g->n_local+j]=tc_half_to_double(tc_generate_a(generator,seed,
+                                     g->row_offset+i,g->col_offset+j));
+    #pragma omp parallel for schedule(static)
+    for (size_t j=0; j<g->n_local; ++j)
+        for (int c=0;c<k;++c)
+            X[j*(size_t)k+(size_t)c]=g->pi==0 ?
+                tc_half_to_double(tc_generate_x(generator,seed,g->col_offset+j,c)) : 0.0;
+}
+
+void matgen_local_fp32(const Grid *g, int k, Generator generator, uint64_t seed,
+                       int fp16_exact, float *A, float *X)
+{
+    #pragma omp parallel for schedule(static)
+    for (size_t i=0; i<g->m_local; ++i)
+        for (size_t j=0; j<g->n_local; ++j) {
+            const size_t row=g->row_offset+i, col=g->col_offset+j;
+            const double v=fp16_exact ? tc_half_to_double(tc_generate_a(generator,seed,row,col))
+                                       : matgen_a(generator,seed,row,col);
+            A[i*g->n_local+j]=(float)v;
+        }
+    #pragma omp parallel for schedule(static)
+    for (size_t j=0; j<g->n_local; ++j)
+        for (int c=0; c<k; ++c) {
+            const double v=fp16_exact ? tc_half_to_double(tc_generate_x(generator,seed,g->col_offset+j,c))
+                                       : matgen_x(generator,seed,g->col_offset+j,c);
+            X[j*(size_t)k+(size_t)c]=g->pi==0 ? (float)v : 0.0f;
+        }
 }

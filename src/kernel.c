@@ -515,6 +515,8 @@ const char *kernel_name(Kernel kernel)
             return "multirow4_simd_blocked_acc";
         case KERNEL_REGISTER_TILED_CACHE:
             return "register_tiled_cache";
+        case KERNEL_REGISTER_TILED_CACHE_HIERARCHY:
+            return "register_tiled_cache_hierarchy";
         case KERNEL_TRANSPOSED_DOT_SIMD_MULTIROW2:
             return "transposed_dot_simd_multirow2";
         case KERNEL_TRANSPOSED_DOT_SIMD_MULTIROW4:
@@ -554,6 +556,24 @@ const char *kernel_name(Kernel kernel)
 #ifndef MV_CACHE_TILE_N
 #define MV_CACHE_TILE_N 64
 #endif
+#ifndef MV_HIER_L1_M
+#define MV_HIER_L1_M 32
+#endif
+#ifndef MV_HIER_L1_N
+#define MV_HIER_L1_N 48
+#endif
+#ifndef MV_HIER_L2_M
+#define MV_HIER_L2_M 64
+#endif
+#ifndef MV_HIER_L2_N
+#define MV_HIER_L2_N 1344
+#endif
+#ifndef MV_HIER_L3_M
+#define MV_HIER_L3_M 64
+#endif
+#ifndef MV_HIER_L3_N
+#define MV_HIER_L3_N 18752
+#endif
 #define MV_STR_(x) #x
 #define MV_STR(x) MV_STR_(x)
 
@@ -566,6 +586,16 @@ const char *kernel_implementation(Kernel kernel, int k)
         if (k <= 24) return "avx512_" MV_STR(MV_REGISTER_ROWS_24) "x24";
         if (k <= 32) return "avx512_" MV_STR(MV_REGISTER_ROWS_32) "x32";
         return "portable_k_gt_32";
+#else
+        return "portable_no_avx512";
+#endif
+    }
+    if (kernel == KERNEL_REGISTER_TILED_CACHE_HIERARCHY) {
+#if defined(__AVX512F__) && defined(__FMA__)
+        return k<=32 ? "avx512_cache_hier_l1_" MV_STR(MV_HIER_L1_M) "x" MV_STR(MV_HIER_L1_N)
+                       "_l2_" MV_STR(MV_HIER_L2_M) "x" MV_STR(MV_HIER_L2_N)
+                       "_l3_" MV_STR(MV_HIER_L3_M) "x" MV_STR(MV_HIER_L3_N)
+                     : "register_fallback_k_gt_32";
 #else
         return "portable_no_avx512";
 #endif
@@ -606,6 +636,10 @@ void kernel_compute(Kernel kernel, size_t m, size_t n, int k,
     }
     if (kernel == KERNEL_REGISTER_TILED_CACHE) {
         kernel_register_tiled_cache(m,n,k,A,X,Y);
+        return;
+    }
+    if (kernel == KERNEL_REGISTER_TILED_CACHE_HIERARCHY) {
+        kernel_register_tiled_cache_hierarchy(m,n,k,A,X,Y);
         return;
     }
     if (kernel == KERNEL_TRANSPOSED_DOT_SIMD_MULTIROW2) {

@@ -17,6 +17,15 @@ static const char *summary_header_cuda =
     "validation,relative_error,max_abs_error,checksum,memory_total_mib,memory_max_rank_mib,"
     "breakdown,bcast_max_mean_s,compute_max_mean_s,reduce_max_mean_s,omp_proc_bind,omp_places,"
     "cuda_device,cuda_threads,cuda_h2d_max_mean_s,cuda_kernel_max_mean_s,cuda_d2h_max_mean_s\n";
+/* Le campagne precedenti FP64 mantengono ESATTAMENTE il formato CSV storico.
+   Solo i nuovi percorsi (FP32 o dataset comune) riportano metadati espliciti. */
+static const char *summary_header_cuda_precision =
+    "label,M,N,k,P,Q,ranks,threads,kernel,implementation,generator,seed,warmup,reps,"
+    "mean_s,median_s,min_s,max_s,stddev_s,p95_s,gflops,mflops,preprocess_max_s,"
+    "validation,relative_error,max_abs_error,checksum,memory_total_mib,memory_max_rank_mib,"
+    "breakdown,bcast_max_mean_s,compute_max_mean_s,reduce_max_mean_s,omp_proc_bind,omp_places,"
+    "cuda_device,cuda_threads,cuda_h2d_max_mean_s,cuda_kernel_max_mean_s,cuda_d2h_max_mean_s,"
+    "cuda_precision,input_dataset,max_normalized_error\n";
 static const char *summary_header_tc =
     "label,M,N,k,P,Q,ranks,threads,kernel,implementation,generator,seed,warmup,reps,"
     "mean_s,median_s,min_s,max_s,stddev_s,p95_s,gflops,mflops,preprocess_max_s,"
@@ -33,6 +42,11 @@ static const char *raw_header_cuda =
     "label,M,N,k,P,Q,ranks,threads,kernel,implementation,generator,seed,repetition,"
     "total_max_s,bcast_max_s,compute_max_s,reduce_max_s,"
     "cuda_device,cuda_threads,cuda_h2d_max_s,cuda_kernel_max_s,cuda_d2h_max_s\n";
+static const char *raw_header_cuda_precision =
+    "label,M,N,k,P,Q,ranks,threads,kernel,implementation,generator,seed,repetition,"
+    "total_max_s,bcast_max_s,compute_max_s,reduce_max_s,"
+    "cuda_device,cuda_threads,cuda_h2d_max_s,cuda_kernel_max_s,cuda_d2h_max_s,"
+    "cuda_precision,input_dataset\n";
 
 static const char *raw_header_tc =
     "label,M,N,k,P,Q,ranks,threads,kernel,implementation,generator,seed,repetition,"
@@ -121,8 +135,12 @@ FILE *benchmark_open_csv(const char *path, int raw, const Options *o, MPI_Comm c
     if (file == NULL) mv_fail(comm,"Impossibile aprire %s: creare prima la cartella.",path);
     const int cuda=is_cuda_kernel(o->kernel);
     const int tc=o->kernel == KERNEL_CUDA_TENSOR_CORE;
-    const char *expected = raw ? (tc ? raw_header_tc : (cuda ? raw_header_cuda : raw_header))
-                               : (tc ? summary_header_tc : (cuda ? summary_header_cuda : summary_header));
+    const int precision_csv=cuda && !tc &&
+        (o->cuda_precision==MV_CUDA_FP32 || o->cuda_inputs==MV_INPUT_FP16_EXACT);
+    const char *expected = raw ? (tc ? raw_header_tc :
+                         (precision_csv ? raw_header_cuda_precision : (cuda ? raw_header_cuda : raw_header)))
+                         : (tc ? summary_header_tc :
+                         (precision_csv ? summary_header_cuda_precision : (cuda ? summary_header_cuda : summary_header)));
     rewind(file);
     char actual[2048];
     if (fgets(actual,sizeof(actual),file)) {
@@ -178,6 +196,10 @@ void benchmark_write_summary(FILE *file, const Options *o, const Statistics *s,
             fprintf(file,",%.17g,%.17g,FP16,FP32,FP32,%.17g,%.17g",
                     s->cuda_pad_x_mean,validation.max_normalized_error,
                     tc_prepare_h2d_a,tc_prepare_pad_a);
+        else if (o->cuda_precision==MV_CUDA_FP32 || o->cuda_inputs==MV_INPUT_FP16_EXACT)
+            fprintf(file,",%s,%s,%.17g",o->cuda_precision==MV_CUDA_FP32?"FP32":"FP64",
+                    o->cuda_inputs==MV_INPUT_FP16_EXACT?"fp16-exact":"legacy",
+                    validation.max_normalized_error);
     }
     fputc('\n',file);
 }
@@ -194,6 +216,9 @@ void benchmark_write_samples(FILE *file, const Options *o, const Sample *samples
                     samples[r].cuda_h2d,samples[r].cuda_kernel,samples[r].cuda_d2h);
             if (o->kernel == KERNEL_CUDA_TENSOR_CORE)
                 fprintf(file,",%.17g",samples[r].cuda_pad_x);
+            else if (o->cuda_precision==MV_CUDA_FP32 || o->cuda_inputs==MV_INPUT_FP16_EXACT)
+                fprintf(file,",%s,%s",o->cuda_precision==MV_CUDA_FP32?"FP32":"FP64",
+                        o->cuda_inputs==MV_INPUT_FP16_EXACT?"fp16-exact":"legacy");
         }
         fputc('\n',file);
     }

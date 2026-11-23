@@ -78,9 +78,34 @@ if(MV_CACHE_TUNING)
     endif()
 endif()
 
+# Variante sperimentale su tre livelli, distinta dal cache tiling monolivello.
+# Le dimensioni di default sono nominali per k=32 e NON riservano cache.
+option(MV_HIER_TUNING "Permetti tile gerarchici sperimentali" OFF)
+if(MV_HIER_TUNING)
+    set(MV_HIER_L1_M "32" CACHE STRING "Righe tile L1")
+    set(MV_HIER_L1_N "48" CACHE STRING "Colonne tile L1")
+    set(MV_HIER_L2_M "64" CACHE STRING "Righe tile L2")
+    set(MV_HIER_L2_N "1344" CACHE STRING "Colonne tile L2")
+    set(MV_HIER_L3_M "64" CACHE STRING "Righe tile L3")
+    set(MV_HIER_L3_N "18752" CACHE STRING "Colonne tile L3")
+    foreach(item IN ITEMS L1_M L1_N L2_M L2_N L3_M L3_N)
+        if(NOT "${MV_HIER_${item}}" MATCHES "^[1-9][0-9]*$")
+            message(FATAL_ERROR "MV_HIER_${item} deve essere un intero positivo")
+        endif()
+    endforeach()
+    math(EXPR MV_HIER_REMAINDER "${MV_HIER_L1_M} % 4")
+    if(NOT MV_HIER_REMAINDER EQUAL 0 OR MV_HIER_L1_M GREATER 64 OR
+       MV_HIER_L1_M GREATER MV_HIER_L2_M OR
+       MV_HIER_L2_M GREATER MV_HIER_L3_M OR MV_HIER_L1_N GREATER MV_HIER_L2_N OR
+       MV_HIER_L2_N GREATER MV_HIER_L3_N)
+        message(FATAL_ERROR "Gerarchia non valida: L1 <= L2 <= L3; L1_M multiplo di 4")
+    endif()
+endif()
+
 add_library(mvcore
     src/common.c src/partition.c src/grid.c src/matgen.c src/tensor_core_data.c
     src/kernel.c src/kernel_register_tiled.c src/kernel_register_cache.c
+    src/kernel_register_cache_hierarchy.c
     src/kernel_transposed_multirow.c src/serial.c src/mvm.c src/options.c
     src/validate.c src/benchmark.c)
 target_include_directories(mvcore PUBLIC include)
@@ -110,6 +135,13 @@ if(MV_CACHE_TUNING)
         MV_CACHE_TILE_N=${MV_CACHE_TILE_N})
 endif()
 
+if(MV_HIER_TUNING)
+    target_compile_definitions(mvcore PRIVATE
+        MV_HIER_L1_M=${MV_HIER_L1_M} MV_HIER_L1_N=${MV_HIER_L1_N}
+        MV_HIER_L2_M=${MV_HIER_L2_M} MV_HIER_L2_N=${MV_HIER_L2_N}
+        MV_HIER_L3_M=${MV_HIER_L3_M} MV_HIER_L3_N=${MV_HIER_L3_N})
+endif()
+
 if(MV_NATIVE)
     if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(mvcore PRIVATE -march=native)
@@ -123,7 +155,8 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
         COMPILE_OPTIONS "-fno-tree-vectorize;-ffp-contract=off")
     if(MV_VECTOR_REPORT)
         set_source_files_properties(src/kernel.c src/kernel_register_tiled.c
-            src/kernel_register_cache.c src/kernel_transposed_multirow.c PROPERTIES
+            src/kernel_register_cache.c src/kernel_register_cache_hierarchy.c
+            src/kernel_transposed_multirow.c PROPERTIES
             COMPILE_OPTIONS "-fopt-info-vec-optimized;-fopt-info-vec-missed")
     endif()
 elseif(MV_VECTOR_REPORT)
@@ -141,6 +174,12 @@ target_compile_options(mvm PRIVATE -Wall -Wextra -Wpedantic)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(test_cuda_fp32_data tests/test_cuda_fp32_data.c)
+    target_link_libraries(test_cuda_fp32_data PRIVATE mvcore)
+    add_test(NAME cuda_fp32_data COMMAND test_cuda_fp32_data)
+    add_executable(test_cuda_fp32_options tests/test_cuda_fp32_options.c)
+    target_link_libraries(test_cuda_fp32_options PRIVATE mvcore)
+    add_test(NAME cuda_fp32_options COMMAND test_cuda_fp32_options)
     add_executable(test_tensor_core_options tests/test_tensor_core_options.c)
     target_link_libraries(test_tensor_core_options PRIVATE mvcore)
     add_test(NAME tensor_core_options COMMAND test_tensor_core_options)
@@ -194,6 +233,16 @@ if(BUILD_TESTING)
                 ${MPIEXEC_PREFLAGS} $<TARGET_FILE:test_reordered> ${MPIEXEC_POSTFLAGS})
         set_tests_properties(mpi_reordered PROPERTIES PROCESSORS 6 TIMEOUT 60)
         if(MV_ENABLE_CUDA)
+            foreach(cuda_kernel IN ITEMS cuda_baseline cuda_block_per_row cuda_shared_tiled)
+                add_test(NAME mpi_${cuda_kernel}_fp32_uneven
+                    COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 4
+                        ${MPIEXEC_PREFLAGS} $<TARGET_FILE:mvm> ${MPIEXEC_POSTFLAGS}
+                        --M 11 --N 13 --k 37 --P 2 --Q 2 --threads 1
+                        --kernel ${cuda_kernel} --cuda-precision fp32
+                        --cuda-inputs fp16-exact --warmup 1 --reps 3 --check)
+                set_tests_properties(mpi_${cuda_kernel}_fp32_uneven PROPERTIES
+                    PROCESSORS 4 TIMEOUT 120)
+            endforeach()
             add_test(NAME mpi_cuda_uneven
                 COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 4
                     ${MPIEXEC_PREFLAGS} $<TARGET_FILE:mvm> ${MPIEXEC_POSTFLAGS}
@@ -224,6 +273,11 @@ if(BUILD_TESTING)
         endif()
     endif()
     if(MV_ENABLE_CUDA)
+        add_executable(test_cuda_fp32 tests/test_cuda_fp32.c)
+        target_link_libraries(test_cuda_fp32 PRIVATE mvcore)
+        target_compile_options(test_cuda_fp32 PRIVATE -Wall -Wextra -Wpedantic)
+        add_test(NAME cuda_fp32_kernels COMMAND test_cuda_fp32)
+        set_tests_properties(cuda_fp32_kernels PROPERTIES TIMEOUT 180)
         add_executable(test_cuda_baseline tests/test_cuda_baseline.c)
         target_link_libraries(test_cuda_baseline PRIVATE mvcore)
         target_compile_options(test_cuda_baseline PRIVATE -Wall -Wextra -Wpedantic)

@@ -39,6 +39,7 @@ int options_parse(int argc, char **argv, Options *o, char *error, size_t capacit
         .cuda_tile_m=16, .cuda_tile_n=32, .cuda_tile_k=4,
         .kernel=KERNEL_SPECIALIZED, .generator=GENERATOR_RANDOM};
     int cuda_threads_explicit = 0, atol_explicit=0, rtol_explicit=0;
+    int cuda_precision_explicit=0, cuda_inputs_explicit=0;
     int cuda_tile_m_explicit=0, cuda_tile_k_explicit=0;
     for (int i = 1; i < argc; ++i) {
         const char *key = argv[i];
@@ -93,7 +94,17 @@ int options_parse(int argc, char **argv, Options *o, char *error, size_t capacit
                 if (real == 0.0) goto invalid;
                 o->check_max_flops=real;
             }
-                   } else if (!strcmp(key,"--kernel")) {
+        } else if (!strcmp(key,"--cuda-precision")) {
+            if (!strcmp(value,"fp64")) o->cuda_precision=MV_CUDA_FP64;
+            else if (!strcmp(value,"fp32")) o->cuda_precision=MV_CUDA_FP32;
+            else goto invalid;
+            cuda_precision_explicit=1;
+        } else if (!strcmp(key,"--cuda-inputs")) {
+            if (!strcmp(value,"legacy")) o->cuda_inputs=MV_INPUT_LEGACY;
+            else if (!strcmp(value,"fp16-exact")) o->cuda_inputs=MV_INPUT_FP16_EXACT;
+            else goto invalid;
+            cuda_inputs_explicit=1;
+        } else if (!strcmp(key,"--kernel")) {
                        if (!strcmp(value,"baseline")) o->kernel=KERNEL_BASELINE;
                        else if (!strcmp(value,"simd")) o->kernel=KERNEL_SIMD;
                        else if (!strcmp(value,"specialized")) o->kernel=KERNEL_SPECIALIZED;
@@ -105,6 +116,7 @@ int options_parse(int argc, char **argv, Options *o, char *error, size_t capacit
                        else if (!strcmp(value,"transposed_dot_simd_multiacc")) o->kernel=KERNEL_TRANSPOSED_DOT_SIMD_MULTIACC;
                        else if (!strcmp(value,"register_tiled")) o->kernel=KERNEL_REGISTER_TILED;
                        else if (!strcmp(value,"register_tiled_cache")) o->kernel=KERNEL_REGISTER_TILED_CACHE;
+                       else if (!strcmp(value,"register_tiled_cache_hierarchy")) o->kernel=KERNEL_REGISTER_TILED_CACHE_HIERARCHY;
                        else if (!strcmp(value,"multirow4_simd_blocked_acc")) o->kernel=KERNEL_MULTIROW4_SIMD_BLOCKED_ACC;
                        else if (!strcmp(value,"transposed_dot_simd_multirow2")) o->kernel=KERNEL_TRANSPOSED_DOT_SIMD_MULTIROW2;
                        else if (!strcmp(value,"transposed_dot_simd_multirow4")) o->kernel=KERNEL_TRANSPOSED_DOT_SIMD_MULTIROW4;
@@ -134,6 +146,29 @@ int options_parse(int argc, char **argv, Options *o, char *error, size_t capacit
 invalid:
         snprintf(error, capacity, "Valore non valido per %s: %s.", key, value);
         return -1;
+    }
+    const int conventional_cuda = o->kernel == KERNEL_CUDA_BASELINE ||
+                                  o->kernel == KERNEL_CUDA_BLOCK_PER_ROW ||
+                                  o->kernel == KERNEL_CUDA_SHARED_TILED;
+    if (!conventional_cuda && o->kernel != KERNEL_CUDA_TENSOR_CORE &&
+        (cuda_precision_explicit || cuda_inputs_explicit)) {
+        snprintf(error,capacity,"--cuda-precision e --cuda-inputs richiedono un kernel CUDA.");
+        return -1;
+    }
+    if (o->kernel == KERNEL_CUDA_TENSOR_CORE && cuda_precision_explicit) {
+        snprintf(error,capacity,"Tensor Core usa sempre input FP16 e output FP32: omettere --cuda-precision.");
+        return -1;
+    }
+    if (o->kernel == KERNEL_CUDA_TENSOR_CORE && cuda_inputs_explicit &&
+        o->cuda_inputs != MV_INPUT_FP16_EXACT) {
+        snprintf(error,capacity,"Tensor Core accetta soltanto --cuda-inputs fp16-exact.");
+        return -1;
+    }
+    if (o->kernel == KERNEL_CUDA_TENSOR_CORE)
+        o->cuda_inputs=MV_INPUT_FP16_EXACT;
+    if (conventional_cuda && o->cuda_precision == MV_CUDA_FP32) {
+        if (!atol_explicit) o->atol=1e-6;
+        if (!rtol_explicit) o->rtol=1e-4;
     }
     if (o->kernel == KERNEL_CUDA_TENSOR_CORE) {
         /* I default di tiled FP64 non si applicano a WMMA: 32x8. */
@@ -208,17 +243,19 @@ void options_help(const char *program)
         "  --P RIGHE_GRID --Q COLONNE_GRID    (default 1,1)\n"
         "  --threads T                       thread per processo, default 1\n"
         "  --cuda-threads T                  TC=32; baseline=256; block_per_row=512\n"
+        "  --cuda-precision fp64|fp32        tre CUDA classici; default fp64\n"
+        "  --cuda-inputs legacy|fp16-exact  input comuni rappresentabili in half; default legacy\n"
         "  --cuda-tile-m BM                  righe tile Shared tiled, default 16\n"
         "  --cuda-tile-n BN                  profondita' tile Shared tiled, default 32\n"
         "  --cuda-tile-k BK                  colonne tile Shared tiled, default 4\n"        "  --cuda-device D                   indice GPU CUDA, default 0\n"
         "  shared tiled: thread/blocco = BM*BK (default 64), geometrie nel documento CUDA_SHARED_TILED\n"
         "  tensor core: --cuda-tile-m / --cuda-tile-k = 32x8 (default),16x16,8x32; 32 thread\n"
-        "  --kernel baseline|simd|specialized|multirow2|multirow4|multirow4_simd|multirow4_simd_blocked|transposed_dot_simd|transposed_dot_simd_multiacc|register_tiled|register_tiled_cache|multirow4_simd_blocked_acc|transposed_dot_simd_multirow2|transposed_dot_simd_multirow4|cuda_baseline|cuda_block_per_row|cuda_shared_tiled|cuda_tensor_core (default specialized)\n"
+        "  --kernel baseline|simd|specialized|multirow2|multirow4|multirow4_simd|multirow4_simd_blocked|transposed_dot_simd|transposed_dot_simd_multiacc|register_tiled|register_tiled_cache|register_tiled_cache_hierarchy|multirow4_simd_blocked_acc|transposed_dot_simd_multirow2|transposed_dot_simd_multirow4|cuda_baseline|cuda_block_per_row|cuda_shared_tiled|cuda_tensor_core (default specialized)\n"
         "  --generator formula|random|example (default random)\n"
         "  --seed S                          seed ripetibile, default 1\n"
         "  --reps R --warmup W                default 30,3\n"
         "  --check                           confronto seriale fuori dal timing\n"
-        "  --atol A --rtol R                  FP64 default 1e-12,1e-10; TC=1e-6,1e-3\n"
+        "  --atol A --rtol R                  FP64=1e-12,1e-10; FP32=1e-6,1e-4; TC=1e-6,1e-3\n"
         "  --tc-max-norm-error E             TC errore massimo normalizzato, default 0.005\n"
         "  --check-max-flops F                limite seriale, default 1e8\n"
         "  --breakdown                       misura separata delle tre fasi\n"

@@ -9,4 +9,7 @@
 cudaError_t cuda_block_per_row_launch(size_t m, size_t n, int k,
                                      const double *dA, const double *dX, double *dY,
                                      int threads, cudaStream_t stream);
+cudaError_t cuda_block_per_row_launch_fp32(size_t m, size_t n, int k,
+                                          const float *dA, const float *dX, float *dY,
+                                          int threads, cudaStream_t stream);
 #endif

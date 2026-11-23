@@ -32,6 +32,17 @@ class HybridCampaignTests(unittest.TestCase):
                 self.assertEqual(len(allcpus), config['logical_cpus'])
                 self.assertEqual(len(plan['ranks']), config['ranks_count'])
 
+    def test_optional_five_mpi_processes_four_physical_threads(self):
+        self.assertNotIn('5x1:4', hybrid.PHYSICAL)
+        self.assertIn('5x1:4', hybrid.EXTRA_PHYSICAL)
+        config = hybrid.parse_config('physical', '5x1:4')
+        self.assertEqual(config['name'], 'physical-5x1:4')
+        self.assertEqual(config['ranks_count'], 5)
+        place = hybrid.placement_for(config, self.cpus)
+        self.assertEqual(len(place['ranks']), 5)
+        self.assertEqual([len(v) for v in place['ranks']], [4]*5)
+        self.assertEqual(len(set(place['cpu_flat'])), 20)
+
     def test_mpi_core_bindings(self):
         c = hybrid.parse_config('physical', '2x2:5')
         self.assertEqual(hybrid.placement_for(c, self.cpus)['ranks'],
